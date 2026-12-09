@@ -1,18 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useLanguage } from "@/contexts/LanguageContext";
 import ModulePageHeading from "@/components/shared/ModulePageHeading";
 import VoiceTypingField from "@/components/shared/VoiceTypingField";
 import { escapeHtml } from "@/lib/print/escapeHtml";
 import { PRINT_ADDA_NAME_TOKEN, writeAddaBrandedPrintDocument } from "@/lib/print/legacyPrintBranding";
 import { useModuleTransportPrint } from "@/components/print/ModuleTransportPrintButton";
+import { resolveOilTargetAddaId, resolveOwnedOilStore, type OilRole, type OwnedOilStoreState } from "./tenantContext";
 import { supabase } from "@/lib/supabase/client";
 import OilSupplierAccount from "./OilSupplierAccount";
 import { readManualVoucherSourceEditContext, returnToManualVoucherAfterSourceEdit, type ManualVoucherSourceEditContext } from "@/lib/manualVoucherSourceEdit";
 import { money, productLabel, type OilExternalSale, type OilMovementType, type OilProduct, type OilPurchase, type OilShop, type OilStockMovement, type OilSupplierBill, type OilVehicleEntry, type PartyOption, type PurchaseLine, type VehicleOption } from "./types";
 
 type Tab = "dashboard" | "shops" | "account" | "products" | "store" | "vehicle" | "sales" | "stock" | "history";
+type AddaOption = { id: string; name: string };
 const today = () => new Date().toISOString().slice(0, 10);
 const line = (): PurchaseLine => ({ key: crypto.randomUUID(), oilProductId: "", liters: "", ratePerLiter: "", batchReference: "" });
 const input = "w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-slate-950 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100";
@@ -25,6 +27,10 @@ export default function OilManager() {
   const { t, dir, language } = useLanguage();
   const [tab, setTab] = useState<Tab>("dashboard");
   const [addaId, setAddaId] = useState("");
+  const [role, setRole] = useState<OilRole | null>(null);
+  const isSuperAdmin = role === "super_admin";
+  const [addaOptions, setAddaOptions] = useState<AddaOption[]>([]);
+  const [contextLoading, setContextLoading] = useState(true);
   const [shops, setShops] = useState<OilShop[]>([]);
   const [products, setProducts] = useState<OilProduct[]>([]);
   const [vehicles, setVehicles] = useState<VehicleOption[]>([]);
@@ -39,6 +45,7 @@ export default function OilManager() {
   const [error, setError] = useState("");
   const [manualSourceEditContext, setManualSourceEditContext] = useState<ManualVoucherSourceEditContext | null>(null);
   const lock = useRef(false);
+  const loadRequestRef = useRef(0);
   const modulePrint = useModuleTransportPrint("oil", addaId || null, language);
 
   useEffect(() => {
@@ -52,24 +59,29 @@ export default function OilManager() {
     }
   }, []);
 
-  const load = useCallback(async () => {
-    setLoading(true); setError("");
-    const auth = await supabase.auth.getUser();
-    if (!auth.data.user) { setError(t("oil.messages.auth")); setLoading(false); return; }
-    const profile = await supabase.from("profiles").select("adda_id,is_active").eq("id", auth.data.user.id).maybeSingle();
-    if (profile.error || !profile.data?.is_active || !profile.data.adda_id) { setError(t("oil.messages.auth")); setLoading(false); return; }
-    setAddaId(profile.data.adda_id);
+  const clearOilData = useCallback(() => {
+    setShops([]); setProducts([]); setVehicles([]); setParties([]); setPurchases([]);
+    setSupplierBills([]); setMovements([]); setVehicleEntries([]); setSales([]);
+  }, []);
+
+  const loadForAdda = useCallback(async (targetAddaId: string) => {
+    const requestId = ++loadRequestRef.current;
+    clearOilData();
+    setError("");
+    if (!targetAddaId) { setLoading(false); return; }
+    setLoading(true);
     const [shopResult, productResult, vehicleResult, partyResult, purchaseResult, movementResult, entryResult, saleResult, supplierBillResult] = await Promise.all([
-      supabase.from("oil_shops").select("id,adda_id,shop_name,shop_type,owner_name,phone,address,opening_balance,is_active").order("shop_name"),
-      supabase.from("oil_products").select("id,adda_id,oil_type,brand,grade,is_active").order("oil_type"),
-      supabase.from("vehicles").select("id,vehicle_no,owner_name").order("vehicle_no"),
-      supabase.from("parties").select("id,name").eq("is_active", true).order("name"),
-      supabase.from("oil_purchases").select("id,purchase_date,oil_shop_id,bill_no,total_amount,paid_amount,remaining_amount,payment_status,remarks,oil_shops(shop_name),oil_purchase_items(oil_product_id,liters,rate_per_liter,batch_reference)").order("purchase_date", { ascending: false }),
-      supabase.from("oil_stock_movements").select("id,movement_date,oil_product_id,movement_type,liters_in,liters_out,unit_cost,reference_type,reference_id,remarks").order("movement_date", { ascending: true }).order("created_at", { ascending: true }),
-      supabase.from("oil_vehicle_entries").select("id,entry_date,vehicle_id,source_type,oil_shop_id,oil_product_id,liters,rate_per_liter,total_amount,bill_no,odometer,next_oil_change_date,remarks").order("entry_date", { ascending: false }),
-      supabase.from("oil_external_sales").select("id,sale_date,oil_product_id,vehicle_no,party_id,owner_name,phone,liters,sale_rate_per_liter,total_amount,received_amount,remaining_amount,sale_status,payment_method,remarks").order("sale_date", { ascending: false }),
-      supabase.from("oil_supplier_bills").select("id,oil_shop_id,source_type,oil_purchase_id,oil_vehicle_entry_id,bill_date,bill_no,amount,paid_amount,remaining_amount,payment_status"),
+      supabase.from("oil_shops").select("id,adda_id,shop_name,shop_type,owner_name,phone,address,opening_balance,is_active").eq("adda_id", targetAddaId).order("shop_name"),
+      supabase.from("oil_products").select("id,adda_id,oil_type,brand,grade,is_active").eq("adda_id", targetAddaId).order("oil_type"),
+      supabase.from("vehicles").select("id,adda_id,vehicle_no,owner_name").eq("adda_id", targetAddaId).order("vehicle_no"),
+      supabase.from("parties").select("id,adda_id,name").eq("adda_id", targetAddaId).eq("is_active", true).order("name"),
+      supabase.from("oil_purchases").select("id,adda_id,purchase_date,oil_shop_id,bill_no,total_amount,paid_amount,remaining_amount,payment_status,remarks,oil_shops(shop_name),oil_purchase_items(oil_product_id,liters,rate_per_liter,batch_reference)").eq("adda_id", targetAddaId).order("purchase_date", { ascending: false }),
+      supabase.from("oil_stock_movements").select("id,adda_id,movement_date,oil_product_id,movement_type,liters_in,liters_out,unit_cost,reference_type,reference_id,remarks").eq("adda_id", targetAddaId).order("movement_date", { ascending: true }).order("created_at", { ascending: true }),
+      supabase.from("oil_vehicle_entries").select("id,adda_id,entry_date,vehicle_id,source_type,oil_shop_id,oil_product_id,liters,rate_per_liter,total_amount,bill_no,odometer,next_oil_change_date,remarks").eq("adda_id", targetAddaId).order("entry_date", { ascending: false }),
+      supabase.from("oil_external_sales").select("id,adda_id,sale_date,oil_product_id,vehicle_no,party_id,owner_name,phone,liters,sale_rate_per_liter,total_amount,received_amount,remaining_amount,sale_status,payment_method,remarks").eq("adda_id", targetAddaId).order("sale_date", { ascending: false }),
+      supabase.from("oil_supplier_bills").select("id,adda_id,oil_shop_id,source_type,oil_purchase_id,oil_vehicle_entry_id,bill_date,bill_no,amount,paid_amount,remaining_amount,payment_status").eq("adda_id", targetAddaId),
     ]);
+    if (requestId !== loadRequestRef.current) return;
     const failed = [
       { query: "oil_shops", result: shopResult },
       { query: "oil_products", result: productResult },
@@ -109,6 +121,7 @@ export default function OilManager() {
     const linkResult = oilEntryIds.length === 0
       ? { data: [] as Array<{ oil_vehicle_entry_id: string; voucher_id: number }>, error: null }
       : await supabase.from("voucher_oil_entries").select("oil_vehicle_entry_id,voucher_id").in("oil_vehicle_entry_id", oilEntryIds);
+    if (requestId !== loadRequestRef.current) return;
     if (linkResult.error) {
       console.error("Oil Voucher attachment status load failed", linkResult.error);
       setError(t("oil.messages.loadFailed")); setLoading(false); return;
@@ -116,7 +129,8 @@ export default function OilManager() {
     const voucherIds = Array.from(new Set((linkResult.data ?? []).map((link) => Number(link.voucher_id))));
     const voucherResult = voucherIds.length === 0
       ? { data: [] as Array<{ id: number; expense_no: string | null; expense_date: string | null }>, error: null }
-      : await supabase.from("expenses").select("id,expense_no,expense_date").in("id", voucherIds);
+      : await supabase.from("expenses").select("id,expense_no,expense_date").eq("adda_id", targetAddaId).in("id", voucherIds);
+    if (requestId !== loadRequestRef.current) return;
     if (voucherResult.error) {
       console.error("Oil-linked Voucher metadata load failed", voucherResult.error);
       setError(t("oil.messages.loadFailed")); setLoading(false); return;
@@ -127,11 +141,46 @@ export default function OilManager() {
     setSales((saleResult.data ?? []).map((x) => ({ id:String(x.id),saleDate:x.sale_date,oilProductId:String(x.oil_product_id),vehicleNo:x.vehicle_no,partyId:x.party_id?String(x.party_id):"",ownerName:x.owner_name??"",phone:x.phone??"",liters:num(x.liters),saleRatePerLiter:num(x.sale_rate_per_liter),totalAmount:num(x.total_amount),receivedAmount:num(x.received_amount),remainingAmount:num(x.remaining_amount),saleStatus:x.sale_status,paymentMethod:x.payment_method??"",remarks:x.remarks??"" })));
     setSupplierBills((supplierBillResult.data ?? []).map(x=>({id:String(x.id),oilShopId:String(x.oil_shop_id),sourceType:x.source_type as OilSupplierBill["sourceType"],sourceId:String(x.oil_purchase_id??x.oil_vehicle_entry_id),billDate:x.bill_date,billNo:x.bill_no??"",amount:num(x.amount),paidAmount:num(x.paid_amount),remainingAmount:num(x.remaining_amount),paymentStatus:x.payment_status})));
     setLoading(false);
-  }, [t]);
+  }, [clearOilData, t]);
+
+  const initializeContext = useCallback(async () => {
+    setContextLoading(true);
+    setError("");
+    let failureKey = "oil.messages.auth";
+    try {
+      const auth = await supabase.auth.getUser();
+      if (!auth.data.user || auth.error) throw auth.error ?? new Error("No authenticated user.");
+      const profile = await supabase.from("profiles").select("adda_id,role,is_active").eq("id", auth.data.user.id).maybeSingle();
+      if (profile.error || !profile.data?.is_active) throw profile.error ?? new Error("Inactive profile.");
+      if (profile.data.role === "super_admin") {
+        setRole("super_admin");
+        failureKey = "oil.messages.loadFailed";
+        const addaResult = await supabase.from("addas").select("id,name").order("name");
+        if (addaResult.error) throw addaResult.error;
+        setAddaOptions((addaResult.data ?? []).map((row) => ({ id: String(row.id), name: row.name })));
+        setAddaId("");
+        setLoading(false);
+        return;
+      }
+      const targetAddaId = resolveOilTargetAddaId(profile.data.role, profile.data.adda_id, "");
+      if (!targetAddaId) throw new Error("An active Adda Admin profile is required.");
+      setRole("adda_admin");
+      setAddaOptions([]);
+      setAddaId(targetAddaId);
+      await loadForAdda(targetAddaId);
+    } catch (contextError) {
+      console.error("Oil Adda context could not be resolved:", contextError);
+      setError(t(failureKey));
+      setLoading(false);
+    } finally {
+      setContextLoading(false);
+    }
+  }, [loadForAdda, t]);
+  const initializeContextEvent = useEffectEvent(() => { void initializeContext(); });
   useEffect(() => {
-    const timer = window.setTimeout(() => void load(), 0);
+    const timer = window.setTimeout(() => initializeContextEvent(), 0);
     return () => window.clearTimeout(timer);
-  }, [load]);
+  }, []);
 
   const stock = useMemo(() => new Map(products.map((p) => [p.id, movements.filter((m) => m.oilProductId===p.id).reduce((sum,m)=>sum+m.litersIn-m.litersOut,0)])), [products,movements]);
   const totalStock = [...stock.values()].reduce((sum,value)=>sum+value,0);
@@ -139,30 +188,33 @@ export default function OilManager() {
   const externalSales = sales.reduce((sum,row)=>sum+row.totalAmount,0);
   const run = async (action: () => PromiseLike<{ error: { message?: string; code?: string; details?: string; hint?: string } | null }>, successKey: string) => {
     if (lock.current) return false; lock.current=true; setBusy(true); setError("");
-    try { const result=await action(); if(result.error){console.error("Oil operation failed",result.error);setError(t("oil.messages.saveFailed"));return false;} await load(); alert(t(successKey)); return true; }
+    try { const result=await action(); if(result.error){console.error("Oil operation failed",result.error);setError(t("oil.messages.saveFailed"));return false;} await loadForAdda(addaId); alert(t(successKey)); return true; }
     finally { lock.current=false;setBusy(false); }
   };
   const printLegacy = (title: string, body: string) => { const w=window.open("","_blank","width=1100,height=800"); if(!w){alert(t("oil.messages.popup"));return;} void writeAddaBrandedPrintDocument(w, `<!doctype html><html lang="${escapeHtml(language)}" dir="${escapeHtml(dir)}"><head><title>${escapeHtml(title)}</title><style>@page{size:A4;margin:12mm}body{font-family:Arial;color:#0f172a}h1{border-bottom:3px solid #2563eb;padding-bottom:8px}.meta{color:#334155}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{border:1px solid #94a3b8;padding:7px;text-align:start}th{background:#2563eb;color:white}.total{font-weight:800;font-size:18px;text-align:end;margin-top:18px}</style></head><body><h1>${PRINT_ADDA_NAME_TOKEN} — ${escapeHtml(title)}</h1>${body}<script>window.onload=()=>{window.focus();window.print()}</script></body></html>`, addaId, language === "ur" ? "ur" : "en"); };
   const print = (title: string, body: string) => modulePrint.open(title, body, () => printLegacy(title, body));
 
-  const externalShops = shops.filter((shop) => shop.shopType === "external_supplier");
-  const ownStore = shops.find((shop) => shop.shopType === "adda_owned") ?? null;
+  const externalShops = shops.filter((shop) => shop.addaId === addaId && shop.shopType === "external_supplier");
+  const { state: ownStoreState, store: ownStore } = resolveOwnedOilStore(shops, addaId);
   const tabs: Tab[]=["dashboard","shops","account","products","store","vehicle","sales","stock","history"];
-  if (loading) return <div className="rounded-xl border bg-white p-8 font-bold text-slate-900">{t("oil.loading")}</div>;
+  if (contextLoading || (addaId && loading)) return <div className="rounded-xl border bg-white p-8 font-bold text-slate-900">{t("oil.loading")}</div>;
   return <main dir={dir} className="ut-module-page space-y-5">
     <header className="rounded-2xl border border-blue-100 bg-white p-4 shadow-sm sm:p-5"><ModulePageHeading icon="oil" accent="green" title={t("oil.title")} description={t("oil.description")} /></header>
-    <nav className="flex gap-2 overflow-x-auto rounded-xl border bg-white p-3" aria-label={t("oil.title")}>{tabs.map((name)=>{const needsStore=name==="sales"||name==="stock";const disabled=needsStore&&!ownStore?.isActive;return <button key={name} type="button" disabled={disabled} title={disabled?t("oil.store.disabledNotice"):undefined} onClick={()=>setTab(name)} className={`whitespace-nowrap rounded-lg px-4 py-2.5 font-bold disabled:cursor-not-allowed disabled:border-slate-300 disabled:bg-white disabled:text-amber-700 ${tab===name?"bg-blue-600 text-white":"border border-slate-300 bg-white text-slate-900"}`}>{t(`oil.tabs.${name}`)}</button>})}</nav>
+    {isSuperAdmin && <section className="rounded-xl border bg-white p-4 shadow-sm"><label htmlFor="oil-adda-scope" className="block max-w-xl text-sm font-bold text-slate-800">{t("oil.context.selectAdda")}<select id="oil-adda-scope" className={`${input} mt-2`} value={addaId} disabled={loading||busy} onChange={(event) => { const requestedAddaId = event.target.value; const nextAddaId = addaOptions.some((option) => option.id === requestedAddaId) ? resolveOilTargetAddaId(role, null, requestedAddaId) : ""; setAddaId(nextAddaId); setTab("dashboard"); void loadForAdda(nextAddaId); }}><option value="">{t("oil.context.selectAdda")}</option>{addaOptions.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}</select></label>{!addaOptions.length && <p className="mt-2 text-sm font-semibold text-slate-600">{t("oil.context.noAddas")}</p>}</section>}
     {error&&<div role="alert" className="rounded-lg border border-red-300 bg-white p-4 font-bold text-red-700">{error}</div>}
+    {!addaId ? <Card><p role="status" className="font-bold text-slate-700">{isSuperAdmin ? t("oil.context.selectAddaPrompt") : t("oil.messages.auth")}</p></Card> : <>
+    <nav className="flex gap-2 overflow-x-auto rounded-xl border bg-white p-3" aria-label={t("oil.title")}>{tabs.map((name)=>{const needsStore=name==="sales"||name==="stock";const disabled=needsStore&&ownStoreState!=="active";return <button key={name} type="button" disabled={disabled} title={disabled?(ownStoreState==="duplicate"?t("oil.store.duplicateNotice"):t("oil.store.disabledNotice")):undefined} onClick={()=>setTab(name)} className={`whitespace-nowrap rounded-lg px-4 py-2.5 font-bold disabled:cursor-not-allowed disabled:border-slate-300 disabled:bg-white disabled:text-amber-700 ${tab===name?"bg-blue-600 text-white":"border border-slate-300 bg-white text-slate-900"}`}>{t(`oil.tabs.${name}`)}</button>})}</nav>
     {tab==="dashboard"&&<Dashboard cards={[ ["shops",externalShops.length],["products",products.length],["stock",totalStock],["vehicleExpense",vehicleExpense],["externalSales",externalSales],["supplierBills",supplierBills.length] ]} t={t}/>}
-    {tab==="shops"&&<Shops shops={externalShops} purchases={purchases} vehicleEntries={vehicleEntries} addaId={addaId} busy={busy} t={t} run={run} print={print}/>}
-    {tab==="account"&&<OilSupplierAccount shops={externalShops} onChanged={load} onPrint={(title,body,fallback)=>modulePrint.open(title,body,fallback)}/>}
-    {tab==="products"&&<Products products={products} addaId={addaId} busy={busy} t={t} run={run}/>}
-    {tab==="store"&&<><OwnStore store={ownStore} suppliers={externalShops} products={products} purchases={purchases} stock={stock} addaId={addaId} busy={busy} t={t} run={run} print={print}/><SupplierLiabilitySummary bills={supplierBills.filter(b=>b.sourceType==="oil_purchase")} t={t}/></>}
+    {tab==="shops"&&<Shops key={addaId} shops={externalShops} purchases={purchases} vehicleEntries={vehicleEntries} addaId={addaId} busy={busy} t={t} run={run} print={print}/>}
+    {tab==="account"&&<OilSupplierAccount key={addaId} shops={externalShops} onChanged={() => loadForAdda(addaId)} onPrint={(title,body,fallback)=>modulePrint.open(title,body,fallback)}/>}
+    {tab==="products"&&<Products key={addaId} products={products} addaId={addaId} busy={busy} t={t} run={run}/>}
+    {tab==="store"&&<><OwnStore key={`${addaId}:${ownStore?.id ?? ownStoreState}`} store={ownStore} storeState={ownStoreState} suppliers={externalShops} products={products} purchases={purchases} stock={stock} addaId={addaId} busy={busy} t={t} run={run} print={print}/><SupplierLiabilitySummary bills={supplierBills.filter(b=>b.sourceType==="oil_purchase")} t={t}/></>}
     {tab==="vehicle"&&<><VehicleOil vehicles={vehicles} shops={externalShops} products={products} stock={stock} entries={vehicleEntries} ownStoreEnabled={Boolean(ownStore?.isActive)} busy={busy} t={t} run={run} print={print} manualSourceEditContext={manualSourceEditContext}/><SupplierLiabilitySummary bills={supplierBills.filter(b=>b.sourceType==="oil_vehicle_entry")} t={t}/></>}
     {tab==="sales"&&<Sales products={products} parties={parties} stock={stock} sales={sales} busy={busy} t={t} run={run} print={print}/>}
     {tab==="stock"&&<StockLedger products={products} movements={movements} t={t} print={print}/>}
     {tab==="history"&&<VehicleHistory vehicles={vehicles} products={products} entries={vehicleEntries} t={t} print={print}/>}
     {modulePrint.dialog}
+    </>}
   </main>;
 }
 
@@ -181,7 +233,7 @@ function Dashboard({cards,t}:{cards:Array<[string,number]>;t:T}) { return <div c
 function Shops({shops,purchases,vehicleEntries,addaId,busy,t,run,print}:{shops:OilShop[];purchases:OilPurchase[];vehicleEntries:OilVehicleEntry[];addaId:string;busy:boolean;t:T;run:Run;print:Print}) {
   const empty={shopName:"",ownerName:"",phone:"",address:"",openingBalance:"0"}; const [form,setForm]=useState(empty); const [id,setId]=useState(""); const [search,setSearch]=useState("");
   const list=shops.filter(x=>[x.shopName,x.ownerName,x.phone].join(" ").toLowerCase().includes(search.toLowerCase()));
-  const save=()=>run(()=>id?supabase.from("oil_shops").update({shop_name:form.shopName.trim(),owner_name:form.ownerName||null,phone:form.phone||null,address:form.address||null,opening_balance:num(form.openingBalance)}).eq("id",id).eq("shop_type","external_supplier"):supabase.from("oil_shops").insert({adda_id:addaId,shop_name:form.shopName.trim(),shop_type:"external_supplier",owner_name:form.ownerName||null,phone:form.phone||null,address:form.address||null,opening_balance:num(form.openingBalance)}),"oil.messages.saved").then(ok=>{if(ok){setForm(empty);setId("");}});
+  const save=()=>run(()=>id?supabase.from("oil_shops").update({shop_name:form.shopName.trim(),owner_name:form.ownerName||null,phone:form.phone||null,address:form.address||null,opening_balance:num(form.openingBalance)}).eq("id",id).eq("adda_id",addaId).eq("shop_type","external_supplier"):supabase.from("oil_shops").insert({adda_id:addaId,shop_name:form.shopName.trim(),shop_type:"external_supplier",owner_name:form.ownerName||null,phone:form.phone||null,address:form.address||null,opening_balance:num(form.openingBalance)}),"oil.messages.saved").then(ok=>{if(ok){setForm(empty);setId("");}});
   return <div className="space-y-4"><Card><h2 className="text-xl font-black">{t("oil.shops.title")}</h2><p className="mt-1 font-semibold text-slate-700">{t("oil.shops.description")}</p><div className="mt-4 grid gap-3 md:grid-cols-3">
   <Field name={t("oil.fields.shopName")}><VoiceTypingField fieldLabel={t("oil.fields.shopName")} mode="text"><input className={input} value={form.shopName} onChange={e=>setForm({...form,shopName:e.target.value})}/></VoiceTypingField></Field>
 
@@ -197,7 +249,7 @@ function Shops({shops,purchases,vehicleEntries,addaId,busy,t,run,print}:{shops:O
   <Rows headers={[t("oil.fields.shopName"),t("oil.fields.ownerName"),t("oil.fields.openingBalance"),t("oil.fields.totalBills"),t("oil.fields.paidAmount"),t("oil.fields.remaining"),t("common.actions.title")]} rows={list.map(x=>{const stockBills=purchases.filter(p=>p.oilShopId===x.id);const directVehicleBills=vehicleEntries.filter(entry=>entry.sourceType==="external_shop"&&entry.oilShopId===x.id);const billTotal=stockBills.reduce((sum,p)=>sum+p.totalAmount,0)+directVehicleBills.reduce((sum,entry)=>sum+entry.totalAmount,0);const paid=stockBills.reduce((sum,p)=>sum+p.paidAmount,0);return [x.shopName,x.ownerName||"-",money(x.openingBalance),money(billTotal),money(paid),money(x.openingBalance+billTotal-paid),<div key={x.id} className="flex gap-2"><button className="font-bold text-blue-700" onClick={()=>{setId(x.id);setForm({shopName:x.shopName,ownerName:x.ownerName,phone:x.phone,address:x.address,openingBalance:String(x.openingBalance)})}}>{t("common.actions.edit")}</button><button className="font-bold text-red-700" onClick={()=>window.confirm(t("oil.messages.confirmDelete"))&&void run(()=>supabase.from("oil_shops").delete().eq("id",x.id).eq("shop_type","external_supplier"),"oil.messages.deleted")}>{t("common.actions.delete")}</button></div>]})}/></Card><Card><h3 className="text-lg font-black">{t("oil.shops.accountNoticeTitle")}</h3><p className="mt-1 font-semibold text-slate-700">{t("oil.shops.accountNotice")}</p></Card></div>;
 }
 
-function Products({products,addaId,busy,t,run}:{products:OilProduct[];addaId:string;busy:boolean;t:T;run:Run}) { const empty={oilType:"",brand:"",grade:""};const[form,setForm]=useState(empty);const[id,setId]=useState("");const save=()=>run(()=>id?supabase.from("oil_products").update({oil_type:form.oilType.trim(),brand:form.brand.trim(),grade:form.grade.trim()}).eq("id",id):supabase.from("oil_products").insert({adda_id:addaId,oil_type:form.oilType.trim(),brand:form.brand.trim(),grade:form.grade.trim()}),"oil.messages.saved").then(ok=>{if(ok){setForm(empty);setId("")}});return <div className="space-y-4"><Card><h2 className="text-xl font-black">{t("oil.products.title")}</h2><div className="mt-4 grid gap-3 md:grid-cols-3">
+function Products({products,addaId,busy,t,run}:{products:OilProduct[];addaId:string;busy:boolean;t:T;run:Run}) { const empty={oilType:"",brand:"",grade:""};const[form,setForm]=useState(empty);const[id,setId]=useState("");const save=()=>run(()=>id?supabase.from("oil_products").update({oil_type:form.oilType.trim(),brand:form.brand.trim(),grade:form.grade.trim()}).eq("id",id).eq("adda_id",addaId):supabase.from("oil_products").insert({adda_id:addaId,oil_type:form.oilType.trim(),brand:form.brand.trim(),grade:form.grade.trim()}),"oil.messages.saved").then(ok=>{if(ok){setForm(empty);setId("")}});return <div className="space-y-4"><Card><h2 className="text-xl font-black">{t("oil.products.title")}</h2><div className="mt-4 grid gap-3 md:grid-cols-3">
 <Field name={t("oil.fields.oilType")}><VoiceTypingField fieldLabel={t("oil.fields.oilType")} mode="text"><input className={input} value={form.oilType} onChange={e=>setForm({...form,oilType:e.target.value})}/></VoiceTypingField></Field>
 
 <Field name={t("oil.fields.brand")}><VoiceTypingField fieldLabel={t("oil.fields.brand")} mode="text"><input className={input} value={form.brand} onChange={e=>setForm({...form,brand:e.target.value})}/></VoiceTypingField></Field>
@@ -205,13 +257,14 @@ function Products({products,addaId,busy,t,run}:{products:OilProduct[];addaId:str
 <Field name={t("oil.fields.grade")}><VoiceTypingField fieldLabel={t("oil.fields.grade")} mode="text"><input className={input} value={form.grade} onChange={e=>setForm({...form,grade:e.target.value})}/></VoiceTypingField></Field>
 </div><Button className="mt-4" disabled={busy||!form.oilType.trim()} onClick={()=>void save()}>{t(id?"common.actions.update":"common.actions.save")}</Button></Card><Card><Rows headers={[t("oil.fields.oilType"),t("oil.fields.brand"),t("oil.fields.grade"),t("oil.fields.status"),t("common.actions.title")]} rows={products.map(x=>[x.oilType,x.brand||"-",x.grade||"-",x.isActive?t("oil.options.active"):t("oil.options.inactive"),<div key={x.id} className="flex gap-2"><button className="font-bold text-blue-700" onClick={()=>{setId(x.id);setForm({oilType:x.oilType,brand:x.brand,grade:x.grade})}}>{t("common.actions.edit")}</button><button className="font-bold text-amber-700" onClick={()=>void run(()=>supabase.from("oil_products").update({is_active:!x.isActive}).eq("id",x.id),"oil.messages.saved")}>{x.isActive?t("oil.actions.deactivate"):t("oil.actions.activate")}</button></div>])}/></Card></div> }
 
-function OwnStore({store,suppliers,products,purchases,stock,addaId,busy,t,run,print}:{store:OilShop|null;suppliers:OilShop[];products:OilProduct[];purchases:OilPurchase[];stock:Map<string,number>;addaId:string;busy:boolean;t:T;run:Run;print:Print}) {
+function OwnStore({store,storeState,suppliers,products,purchases,stock,addaId,busy,t,run,print}:{store:OilShop|null;storeState:OwnedOilStoreState;suppliers:OilShop[];products:OilProduct[];purchases:OilPurchase[];stock:Map<string,number>;addaId:string;busy:boolean;t:T;run:Run;print:Print}) {
   const [name,setName]=useState(store?.shopName??"");
   useEffect(()=>{const timer=window.setTimeout(()=>setName(store?.shopName??""),0);return()=>window.clearTimeout(timer)},[store]);
-  const saveStore=()=>run(()=>store?supabase.from("oil_shops").update({shop_name:name.trim(),is_active:true}).eq("id",store.id).eq("shop_type","adda_owned"):supabase.from("oil_shops").insert({adda_id:addaId,shop_name:name.trim(),shop_type:"adda_owned",opening_balance:0,is_active:true}),"oil.messages.saved");
+  const saveStore=()=>run(()=>store?supabase.from("oil_shops").update({shop_name:name.trim(),is_active:true}).eq("id",store.id).eq("adda_id",addaId).eq("shop_type","adda_owned"):supabase.from("oil_shops").insert({adda_id:addaId,shop_name:name.trim(),shop_type:"adda_owned",opening_balance:0,is_active:true}),"oil.messages.saved");
+  if (storeState === "duplicate") return <Card><h2 className="text-xl font-black">{t("oil.store.title")}</h2><p role="alert" className="mt-3 font-bold text-amber-800">{t("oil.store.duplicateNotice")}</p></Card>;
   const stockRows=products.map(product=>[productLabel(product),`${num(stock.get(product.id)).toLocaleString("en-PK")} L`]);
   return <div className="space-y-4"><Card><h2 className="text-xl font-black">{t("oil.store.title")}</h2><p className="mt-1 font-semibold text-slate-700">{t("oil.store.description")}</p>
-  <div className="mt-4 flex flex-col gap-3 sm:flex-row"><VoiceTypingField fieldLabel={t("oil.store.name")} mode="text"><input className={input} value={name} onChange={e=>setName(e.target.value)} placeholder={t("oil.store.name")}/></VoiceTypingField><Button disabled={busy||!name.trim()||!addaId} onClick={()=>void saveStore()}>{store?t("common.actions.update"):t("oil.store.enable")}</Button>{store&&<button className="rounded-lg border border-slate-300 bg-white px-5 font-bold text-slate-900" onClick={()=>void run(()=>supabase.from("oil_shops").update({is_active:!store.isActive}).eq("id",store.id).eq("shop_type","adda_owned"),"oil.messages.saved")}>{store.isActive?t("oil.store.disable"):t("oil.store.enable")}</button>}</div>
+  <div className="mt-4 flex flex-col gap-3 sm:flex-row"><VoiceTypingField fieldLabel={t("oil.store.name")} mode="text"><input className={input} value={name} onChange={e=>setName(e.target.value)} placeholder={t("oil.store.name")}/></VoiceTypingField><Button disabled={busy||!name.trim()||!addaId} onClick={()=>void saveStore()}>{store?t("common.actions.update"):t("oil.store.enable")}</Button>{store&&<button className="rounded-lg border border-slate-300 bg-white px-5 font-bold text-slate-900" onClick={()=>void run(()=>supabase.from("oil_shops").update({is_active:!store.isActive}).eq("id",store.id).eq("adda_id",addaId).eq("shop_type","adda_owned"),"oil.messages.saved")}>{store.isActive?t("oil.store.disable"):t("oil.store.enable")}</button>}</div>
   </Card>{!store?.isActive?<Card><p className="font-bold text-amber-700">{t("oil.store.disabledNotice")}</p></Card>:<><Card><div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><div><p className="font-bold text-slate-600">{t("oil.dashboard.stock")}</p><p dir="ltr" className="text-2xl font-black text-blue-700">{[...stock.values()].reduce((sum,value)=>sum+value,0).toLocaleString("en-PK")} L</p></div><div><p className="font-bold text-slate-600">{t("oil.store.productsInStock")}</p><p className="text-2xl font-black text-blue-700">{[...stock.values()].filter(value=>value>0).length}</p></div><div><p className="font-bold text-slate-600">{t("oil.store.purchaseCount")}</p><p className="text-2xl font-black text-blue-700">{purchases.length}</p></div><div><p className="font-bold text-slate-600">{t("oil.store.inventoryNote")}</p><p className="font-semibold text-slate-700">{t("oil.store.ledgerDerived")}</p></div></div><Rows headers={[t("oil.fields.oilProduct"),t("oil.fields.availableStock")]} rows={stockRows}/></Card><Purchases shops={suppliers} products={products} purchases={purchases} busy={busy} t={t} run={run} print={print}/></>}</div>;
 }
 
