@@ -10,10 +10,13 @@ import { escapeHtml } from "@/lib/print/escapeHtml";
 import { PRINT_ADDA_NAME_TOKEN, writeAddaBrandedPrintDocument } from "@/lib/print/legacyPrintBranding";
 import { useModuleTransportPrint } from "@/components/print/ModuleTransportPrintButton";
 import VoiceTypingField from "@/components/shared/VoiceTypingField";
+import { canManagePetrolPumpForAdda } from "@/components/petrolPumps/tenantScope";
 
 type Props = {
   rows: PetrolPumpRow[];
   addaId: string | null;
+  selectedAddaId: string | null;
+  profileRole: string | null;
   search: string;
   setSearch: (value: string) => void;
   onEdit: (row: PetrolPumpRow) => void;
@@ -51,6 +54,8 @@ function getPrintRows(entries: PetrolPumpDieselEntry[], empty: string) {
 export default function PetrolPumpTable({
   rows,
   addaId,
+  selectedAddaId,
+  profileRole,
   search,
   setSearch,
   onEdit,
@@ -71,8 +76,13 @@ export default function PetrolPumpTable({
     (total, row) => total + row.currentBalance,
     0
   );
+  const showAddaColumn = profileRole === "super_admin";
 
   function handlePrintLedger(row: PetrolPumpRow) {
+    if (!row.addaId || row.addaId !== selectedAddaId) {
+      alert(t("petrolPumps.tenant.selectAddaPrompt"));
+      return;
+    }
     const body = `<div class="details">${[
       [t("petrolPumps.fields.pumpName"), row.pumpName], [t("petrolPumps.fields.ownerName"), row.ownerName], [t("petrolPumps.fields.phone"), row.phone],
       [t("petrolPumps.fields.address"), row.address], [t("petrolPumps.fields.openingBalance"), formatAmount(row.openingBalance)],
@@ -296,6 +306,7 @@ export default function PetrolPumpTable({
           <table className="w-full min-w-[1200px] border-collapse bg-white text-sm text-gray-900">
             <thead className="bg-blue-600 text-white">
               <tr>
+                {showAddaColumn && <th className="p-3 text-start font-bold">{t("petrolPumps.tenant.adda")}</th>}
                 <th className="p-3 text-start font-bold">{t("petrolPumps.fields.pumpName")}</th>
                 <th className="p-3 text-start font-bold">{t("petrolPumps.fields.ownerName")}</th>
                 <th className="p-3 text-start font-bold">{t("petrolPumps.fields.phone")}</th>
@@ -314,6 +325,7 @@ export default function PetrolPumpTable({
                   key={row.id}
                   className="border-b border-gray-200 hover:bg-gray-50"
                 >
+                  {showAddaColumn && <td className="p-3 font-semibold text-gray-900">{row.addaName}</td>}
                   <td className="p-3 font-bold text-gray-900">
                     {row.pumpName}
                   </td>
@@ -346,16 +358,28 @@ export default function PetrolPumpTable({
                   </td>
                   <td className="min-w-[230px] p-3">
                     <div className="flex flex-wrap gap-2">
-                      <button
+                      {canManagePetrolPumpForAdda({
+                        allowed: true,
+                        role: profileRole,
+                        filterAddaId: selectedAddaId,
+                        canManage: profileRole === "super_admin" || profileRole === "adda_admin",
+                        requiresAddaSelectionForChanges: selectedAddaId === null,
+                      }, row.addaId) && <button
                         type="button"
                         onClick={() => onEdit(row)}
                         aria-label={`${t("common.edit")} ${row.pumpName}`}
                         className="rounded-lg bg-blue-600 px-3 py-2 font-semibold text-white transition hover:bg-blue-700"
                       >
                         {t("common.edit")}
-                      </button>
+                      </button>}
 
-                      <button
+                      {canManagePetrolPumpForAdda({
+                        allowed: true,
+                        role: profileRole,
+                        filterAddaId: selectedAddaId,
+                        canManage: profileRole === "super_admin" || profileRole === "adda_admin",
+                        requiresAddaSelectionForChanges: selectedAddaId === null,
+                      }, row.addaId) && <button
                         type="button"
                         onClick={() => onDelete(row)}
                         aria-label={`${t("common.delete")} ${row.pumpName}`}
@@ -363,12 +387,13 @@ export default function PetrolPumpTable({
                         className="rounded-lg bg-red-600 px-3 py-2 font-semibold text-white transition hover:bg-red-700 disabled:cursor-not-allowed"
                       >
                         {t("common.delete")}
-                      </button>
+                      </button>}
 
                       <button
                         type="button"
                         onClick={() => handlePrintLedger(row)}
                         aria-label={`${t("petrolPumps.actions.printLedger")} ${row.pumpName}`}
+                        disabled={!row.addaId || row.addaId !== selectedAddaId}
                         className="rounded-lg bg-gray-900 px-3 py-2 font-semibold text-white transition hover:bg-gray-800"
                       >
                         {t("petrolPumps.actions.printLedger")}
@@ -381,7 +406,7 @@ export default function PetrolPumpTable({
 
             <tfoot>
               <tr className="border-t-2 border-gray-300 bg-gray-50 text-gray-900">
-                <td colSpan={4} className="p-3 font-extrabold">
+                <td colSpan={showAddaColumn ? 5 : 4} className="p-3 font-extrabold">
                   {t("common.total")}
                 </td>
                 <td className="p-3 text-right font-extrabold">

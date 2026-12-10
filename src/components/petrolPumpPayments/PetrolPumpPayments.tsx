@@ -11,6 +11,7 @@ import ManualDieselPaymentCorrectionModal from "@/components/petrolPumpPayments/
 import type { ManualDieselCorrectionHistoryView, ManualDieselLinkedPaymentView } from "@/components/petrolPumpPayments/manualDieselPaymentTypes";
 import { buildManualDieselCorrectionRpcPayload } from "@/lib/expenses/manualDieselPaymentCorrection";
 import { publishManualDieselPaymentCorrection } from "@/lib/expenses/manualDieselPaymentCorrectionEvents";
+import { resolvePetrolPumpTenantScope, isCurrentPetrolPumpRequest } from "@/components/petrolPumps/tenantScope";
 
 export type PumpBalanceStatus = "Payable" | "Paid" | "Advance";
 
@@ -56,6 +57,7 @@ export type PetrolPumpPaymentRow = {
 
 type PetrolPumpDatabaseRow = {
   id: string;
+  adda_id: string | null;
   pump_name: string | null;
   owner_name: string | null;
   opening_balance: number | string | null;
@@ -202,88 +204,94 @@ export default function PetrolPumpPayments() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [isCorrecting, setIsCorrecting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  const [profileReady, setProfileReady] = useState(false);
   const saveInProgressRef = useRef(false);
   const deleteInProgressRef = useRef(false);
   const correctionInProgressRef = useRef(false);
+  const dataRequestRef = useRef(0);
+  const correctionRequestRef = useRef(0);
+  const contextAddaRef = useRef<string | null>(null);
+
+  const tenantScope = useMemo(
+    () => resolvePetrolPumpTenantScope({
+      profileReady,
+      profileActive,
+      role: profileRole,
+      ownAddaId: profileRole === "super_admin" ? null : addaId,
+      selectedAddaId: profileRole === "super_admin" ? addaId : null,
+    }),
+    [addaId, profileActive, profileReady, profileRole]
+  );
+  const canUsePumpContext = tenantScope.allowed && Boolean(tenantScope.filterAddaId);
 
   useEffect(() => {
+    // The auth/profile is external state: clear all prior-user/tenant data
+    // synchronously before starting the next authorized profile lookup.
     let active = true;
+    dataRequestRef.current += 1;
+    correctionRequestRef.current += 1;
+    contextAddaRef.current = null;
+    // Clear the old explicit Adda target before profile resolution so a role
+    // switch cannot carry a previous user's selected tenant into this view.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setAddaId(null);
+    setProfileRole(null);
+    setProfileActive(false);
+    setProfileReady(false);
+    setAddas([]);
+    setPumpRows([]);
+    setDieselEntries([]);
+    setPayments([]);
+    setManualDieselLinks([]);
+    setCorrectionHistory([]);
+    setIsLoading(true);
     void supabase.auth.getUser().then(async ({ data }) => {
-      if (!data.user) return;
+      if (!data.user) {
+        if (active) {
+          setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
+          setProfileReady(true);
+        }
+        return;
+      }
       const { data: profile, error: profileError } = await supabase.from("profiles").select("role,adda_id,is_active").eq("id", data.user.id).maybeSingle();
-      if (!active || profileError || !profile?.is_active) return;
+      if (!active) return;
+      if (profileError || !profile?.is_active) {
+        setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
+        setProfileReady(true);
+        return;
+      }
       setProfileRole(profile.role);
       setProfileActive(true);
       if (profile.role === "super_admin") {
+        contextAddaRef.current = null;
         const { data: addaRows, error: addasError } = await supabase.from("addas").select("id,name").order("name");
         if (!active) return;
         if (addasError) {
           setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
+          setProfileReady(true);
           return;
         }
         setAddas((addaRows ?? []).map((row) => ({ id: String(row.id), name: row.name ?? String(row.id) })));
+        setProfileReady(true);
         return;
       }
-      if (profile.adda_id) setAddaId(String(profile.adda_id));
+      if (profile.adda_id) {
+        contextAddaRef.current = String(profile.adda_id);
+        setAddaId(String(profile.adda_id));
+      }
+      else setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
+      setProfileReady(true);
     });
     return () => { active = false; };
   }, [t]);
 
-  const loadPumps = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("petrol_pumps")
-      .select("id, pump_name, owner_name, opening_balance")
-      .order("pump_name", { ascending: true });
-
-    if (error) {
-      console.error("Failed to load petrol pumps for payments:", error);
-      setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
-      setPumpRows([]);
-      return;
-    }
-
-    setPumpRows((data ?? []) as PetrolPumpDatabaseRow[]);
-  }, [t]);
-
-  const loadDieselEntries = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("diesel_entries")
-      .select("id, petrol_pump_id, total_amount, paid_amount, remaining_amount, entry_date");
-
-    if (error) {
-      console.error("Failed to load diesel balances for payments:", error);
-      setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
-      setDieselEntries([]);
-      return;
-    }
-
-    setDieselEntries((data ?? []) as DieselEntryDatabaseRow[]);
-  }, [t]);
-
-  const loadPayments = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("petrol_pump_payments")
-      .select(
-        "id, petrol_pump_id, payment_date, amount, advance_used, payment_now, opening_applied, advance_created, available_advance_before, current_payable_before, remaining_payable, remaining_advance, settlement_status, payment_method, reference_no, remarks, created_at"
-      )
-      .order("payment_date", { ascending: false })
-      .order("created_at", { ascending: false });
-
-    if (error) {
-      console.error("Failed to load petrol pump payments:", error);
-      setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
-      setPayments([]);
-      return;
-    }
-
-    setPayments((data ?? []) as PetrolPumpPaymentDatabaseRow[]);
-  }, [t]);
-
   const loadManualDieselCorrectionData = useCallback(async () => {
+    const requestId = ++correctionRequestRef.current;
+    const requestedAddaId = addaId;
     setManualDieselLinks([]);
     setCorrectionHistory([]);
     setCorrectionLoadError("");
-    if (!addaId) {
+    if (!requestedAddaId) {
       setCorrectionSetupState(profileRole === "super_admin" ? "needs_adda" : "ready");
       return;
     }
@@ -302,6 +310,10 @@ export default function PetrolPumpPayments() {
         .order("created_at", { ascending: false })
         .limit(100),
     ]);
+    if (
+      !isCurrentPetrolPumpRequest(requestId, correctionRequestRef.current) ||
+      contextAddaRef.current !== requestedAddaId
+    ) return;
     const schemaError = isMissingCorrectionSchema(linkResult.error) || isMissingCorrectionSchema(historyResult.error);
     if (schemaError) {
       setCorrectionSetupState("not_deployed");
@@ -332,6 +344,10 @@ export default function PetrolPumpPayments() {
       dieselIds.length ? supabase.from("diesel_entries").select("id,expense_id,manual_voucher_id,vehicle_id,total_amount,paid_amount,remaining_amount,payment_status").in("id", dieselIds) : Promise.resolve({ data: [], error: null }),
       vehicleIds.length ? supabase.from("vehicles").select("id,adda_id,vehicle_no").in("id", vehicleIds) : Promise.resolve({ data: [], error: null }),
     ]);
+    if (
+      !isCurrentPetrolPumpRequest(requestId, correctionRequestRef.current) ||
+      contextAddaRef.current !== requestedAddaId
+    ) return;
     const relationshipError = voucherResult.error || detailResult.error || dieselResult.error || vehicleResult.error;
     if (relationshipError) {
       console.error("Unable to resolve linked Manual Voucher payment references:", { code: relationshipError.code });
@@ -405,20 +421,98 @@ export default function PetrolPumpPayments() {
   }, [addaId, profileRole, t]);
 
   const loadInitialData = useCallback(async () => {
+    const requestId = ++dataRequestRef.current;
     setIsLoading(true);
     setErrorMessage("");
-    await Promise.all([loadPumps(), loadDieselEntries(), loadPayments()]);
+    setPumpRows([]);
+    setDieselEntries([]);
+    setPayments([]);
+    if (!profileReady) return;
+    if (!tenantScope.allowed || !tenantScope.filterAddaId) {
+      setErrorMessage(profileRole === "super_admin"
+        ? t("petrolPumpPayments.correction.selectAddaPrompt")
+        : t("petrolPumpPayments.messages.loadFailed"));
+      setIsLoading(false);
+      return;
+    }
+
+    const { data: pumpData, error: pumpError } = await supabase
+      .from("petrol_pumps")
+      .select("id,adda_id,pump_name,owner_name,opening_balance")
+      .eq("adda_id", tenantScope.filterAddaId)
+      .order("pump_name", { ascending: true });
+    if (pumpError) {
+      console.error("Failed to load Adda-scoped petrol pumps for payments:", pumpError);
+      if (isCurrentPetrolPumpRequest(requestId, dataRequestRef.current)) {
+        setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
+        setIsLoading(false);
+      }
+      return;
+    }
+
+    const scopedPumps = (pumpData ?? []) as PetrolPumpDatabaseRow[];
+    const pumpIds = scopedPumps.map((pump) => pump.id);
+    const scopedDiesel: DieselEntryDatabaseRow[] = [];
+    const scopedPayments: PetrolPumpPaymentDatabaseRow[] = [];
+    for (let offset = 0; pumpIds.length > 0; offset += 1000) {
+      const result = await supabase
+        .from("diesel_entries")
+        .select("id,petrol_pump_id,total_amount,paid_amount,remaining_amount,entry_date")
+        .in("petrol_pump_id", pumpIds)
+        .order("entry_date", { ascending: false })
+        .order("id", { ascending: false })
+        .range(offset, offset + 999);
+      if (result.error) {
+        console.error("Failed to load Adda-scoped Diesel balances:", result.error);
+        if (isCurrentPetrolPumpRequest(requestId, dataRequestRef.current)) {
+          setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
+          setIsLoading(false);
+        }
+        return;
+      }
+      const page = (result.data ?? []) as DieselEntryDatabaseRow[];
+      scopedDiesel.push(...page);
+      if (page.length < 1000) break;
+    }
+    for (let offset = 0; pumpIds.length > 0; offset += 1000) {
+      const result = await supabase
+        .from("petrol_pump_payments")
+        .select("id,petrol_pump_id,payment_date,amount,advance_used,payment_now,opening_applied,advance_created,available_advance_before,current_payable_before,remaining_payable,remaining_advance,settlement_status,payment_method,reference_no,remarks,created_at")
+        .in("petrol_pump_id", pumpIds)
+        .order("payment_date", { ascending: false })
+        .order("created_at", { ascending: false })
+        .range(offset, offset + 999);
+      if (result.error) {
+        console.error("Failed to load Adda-scoped petrol pump payments:", result.error);
+        if (isCurrentPetrolPumpRequest(requestId, dataRequestRef.current)) {
+          setErrorMessage(t("petrolPumpPayments.messages.loadFailed"));
+          setIsLoading(false);
+        }
+        return;
+      }
+      const page = (result.data ?? []) as PetrolPumpPaymentDatabaseRow[];
+      scopedPayments.push(...page);
+      if (page.length < 1000) break;
+    }
+    if (!isCurrentPetrolPumpRequest(requestId, dataRequestRef.current)) return;
+    setPumpRows(scopedPumps);
+    setDieselEntries(scopedDiesel);
+    setPayments(scopedPayments);
     setIsLoading(false);
-  }, [loadDieselEntries, loadPayments, loadPumps]);
+  }, [profileReady, profileRole, t, tenantScope]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void loadInitialData(), 0);
-    return () => window.clearTimeout(timer);
+    // Initial loading intentionally clears old rows and updates loading state.
+    // This effect is the boundary that refreshes the remote tenant-scoped data.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void loadInitialData();
+    return () => { dataRequestRef.current += 1; };
   }, [loadInitialData]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void loadManualDieselCorrectionData(), 0);
-    return () => window.clearTimeout(timer);
+    // This external read updates its own loading/error state after the request.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void loadManualDieselCorrectionData();
   }, [loadManualDieselCorrectionData]);
 
   const pumps = useMemo<PetrolPumpOption[]>(() => {
@@ -547,6 +641,11 @@ export default function PetrolPumpPayments() {
   }
 
   function validateForm() {
+    if (!canUsePumpContext || !tenantScope.filterAddaId) {
+      alert(t("petrolPumpPayments.correction.selectAddaPrompt"));
+      return false;
+    }
+
     if (!paymentDate) {
       alert(t("petrolPumpPayments.validation.dateRequired"));
       return false;
@@ -594,6 +693,10 @@ export default function PetrolPumpPayments() {
   async function handleSave() {
     if (saveInProgressRef.current) return;
     if (!validateForm()) return;
+    if (!selectedPump || !pumpRows.some((pump) => pump.id === selectedPump.id && pump.adda_id === tenantScope.filterAddaId)) {
+      alert(t("petrolPumpPayments.messages.loadFailed"));
+      return;
+    }
 
     saveInProgressRef.current = true;
     setIsSaving(true);
@@ -619,7 +722,7 @@ export default function PetrolPumpPayments() {
         )
       );
       resetForm();
-      await Promise.all([loadPayments(), loadDieselEntries()]);
+      await loadInitialData();
     } catch (error) {
       console.error("Failed to save petrol pump payment:", error);
       alert(t("petrolPumpPayments.messages.saveFailed"));
@@ -630,6 +733,7 @@ export default function PetrolPumpPayments() {
   }
 
   function handleEdit(row: PetrolPumpPaymentRow) {
+    if (!canUsePumpContext || !pumpRows.some((pump) => pump.id === row.petrolPumpId && pump.adda_id === tenantScope.filterAddaId)) return;
     setEditingId(row.id);
     setPaymentDate(row.paymentDate);
     setPetrolPumpId(row.petrolPumpId);
@@ -641,6 +745,7 @@ export default function PetrolPumpPayments() {
   }
 
   async function handleDelete(row: PetrolPumpPaymentRow) {
+    if (!canUsePumpContext || !pumpRows.some((pump) => pump.id === row.petrolPumpId && pump.adda_id === tenantScope.filterAddaId)) return;
     if (deleteInProgressRef.current) return;
     const confirmed = window.confirm(
       `${t("petrolPumpPayments.messages.deleteConfirm")} ${row.pumpName} (${formatAmount(row.amount)})?`
@@ -669,7 +774,7 @@ export default function PetrolPumpPayments() {
       if (editingId === row.id) resetForm();
 
       alert(t("petrolPumpPayments.messages.deleted"));
-      await Promise.all([loadPayments(), loadDieselEntries()]);
+      await loadInitialData();
     } catch (error) {
       console.error("Failed to delete petrol pump payment:", error);
       alert(t("petrolPumpPayments.messages.deleteFailed"));
@@ -724,7 +829,7 @@ export default function PetrolPumpPayments() {
       }
       setSelectedCorrection(null);
       publishManualDieselPaymentCorrection();
-      await Promise.all([loadPayments(), loadDieselEntries(), loadManualDieselCorrectionData()]);
+      await Promise.all([loadInitialData(), loadManualDieselCorrectionData()]);
       alert(t("petrolPumpPayments.correction.success"));
     } catch (error) {
       console.error("Manual Voucher Diesel payment correction request failed:", error);
@@ -735,11 +840,21 @@ export default function PetrolPumpPayments() {
     }
   }
 
-  function selectCorrectionAdda(nextAddaId: string) {
+  function selectAdda(nextAddaId: string) {
+    dataRequestRef.current += 1;
+    correctionRequestRef.current += 1;
+    contextAddaRef.current = nextAddaId || null;
+    resetForm();
+    setPumpRows([]);
+    setDieselEntries([]);
+    setPayments([]);
     setSelectedCorrection(null);
     setManualDieselLinks([]);
     setCorrectionHistory([]);
     setCorrectionLoadError("");
+    setSearch("");
+    setErrorMessage("");
+    setIsLoading(true);
     setAddaId(nextAddaId || null);
   }
 
@@ -750,7 +865,7 @@ export default function PetrolPumpPayments() {
         {profileRole === "super_admin" && (
           <label className="mt-4 block max-w-xl text-sm font-bold text-slate-800">
             {t("petrolPumpPayments.correction.selectAdda")}
-            <select value={addaId ?? ""} onChange={(event) => selectCorrectionAdda(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-3">
+            <select value={addaId ?? ""} onChange={(event) => selectAdda(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-3">
               <option value="">{t("petrolPumpPayments.correction.selectAddaPlaceholder")}</option>
               {addas.map((adda) => <option key={adda.id} value={adda.id}>{adda.name}</option>)}
             </select>
@@ -758,7 +873,7 @@ export default function PetrolPumpPayments() {
         )}
       </header>
 
-      <PetrolPumpPaymentForm
+      {canUsePumpContext && <PetrolPumpPaymentForm
         paymentDate={paymentDate}
         setPaymentDate={setPaymentDate}
         petrolPumpId={petrolPumpId}
@@ -784,7 +899,7 @@ export default function PetrolPumpPayments() {
         isSaving={isSaving}
         isEditing={Boolean(editingId)}
         onCancelEdit={resetForm}
-      />
+      />}
 
       <PetrolPumpPaymentTable
         rows={filteredRows}
