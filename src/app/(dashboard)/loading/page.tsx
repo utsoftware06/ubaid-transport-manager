@@ -17,9 +17,20 @@ import { escapeHtml } from "@/lib/print/escapeHtml";
 import { PRINT_ADDA_NAME_TOKEN, writeAddaBrandedPrintDocument } from "@/lib/print/legacyPrintBranding";
 import { useModuleTransportPrint } from "@/components/print/ModuleTransportPrintButton";
 import { printLabel, printValue, type ModulePrintPresentation } from "@/lib/print/modulePresentation";
+import { initialVehicleDriverIds } from "@/lib/drivers/vehicleDriverSelection";
 
 function singleRelation<T>(relation: T | T[] | null | undefined): T | null {
   return Array.isArray(relation) ? relation[0] ?? null : relation ?? null;
+}
+
+function loadingDriverNames(loading: LoadingRecord): string {
+  const names = [...(loading.loading_driver_selections ?? [])]
+    .sort((left, right) => left.position - right.position)
+    .flatMap((selection) => {
+      const driver = singleRelation(selection.drivers);
+      return driver?.name ? [driver.name] : [];
+    });
+  return names.join(", ") || loading.drivers?.name || "-";
 }
 
 export default function LoadingPage() {
@@ -28,7 +39,11 @@ export default function LoadingPage() {
   const [loadingDate, setLoadingDate] = useState("");
   const [bookingId, setBookingId] = useState("");
   const [vehicleId, setVehicleId] = useState("");
-  const [driverId, setDriverId] = useState("");
+  const [driverIds, setDriverIds] = useState<string[]>([]);
+  const [assignedDriverIds, setAssignedDriverIds] = useState<string[]>([]);
+  const [isLoadingAssignments, setIsLoadingAssignments] = useState(false);
+  const [assignmentError, setAssignmentError] = useState("");
+  const assignmentRequestSequence = useRef(0);
   const [route, setRoute] = useState("");
   const [advanceAmount, setAdvanceAmount] = useState("");
 
@@ -58,6 +73,7 @@ export default function LoadingPage() {
   const [selectedAddaId, setSelectedAddaId] = useState("");
   const loadingCreateRequestId = useRef<string | null>(null);
   const modulePrint = useModuleTransportPrint("loading", selectedAddaId || null, language === "ur" ? "ur" : "en");
+  const driverId = driverIds[0] ?? "";
 
   const selectedLoading = useMemo(() => {
     if (!loadingId) return null;
@@ -77,7 +93,7 @@ export default function LoadingPage() {
         loading.bookings?.sender_name,
         loading.bookings?.receiver_name,
         loading.vehicles?.vehicle_no,
-        loading.drivers?.name,
+        loadingDriverNames(loading),
         loading.route,
         String(loading.bookings?.freight ?? ""),
         String(loading.advance_amount ?? ""),
@@ -246,6 +262,7 @@ export default function LoadingPage() {
         bookings(adda_id, booking_no, sender_name, receiver_name, freight, party_id, parties(name)),
         vehicles(vehicle_no),
         drivers(name),
+        loading_driver_selections(driver_id, position, drivers(name)),
         loading_items(*)
       `
       )
@@ -293,7 +310,9 @@ export default function LoadingPage() {
     setLoadingDate("");
     setBookingId("");
     setVehicleId("");
-    setDriverId("");
+    setDriverIds([]);
+    setAssignedDriverIds([]);
+    setAssignmentError("");
     setRoute("");
     setAdvanceAmount("");
     setEditingLoadingId(null);
@@ -419,11 +438,21 @@ export default function LoadingPage() {
   }
 
   async function handleSaveLoading() {
+    if (isLoadingAssignments) return;
     if (isSavingLoading || !validateLoadingForm()) return;
 
     const { advance, remaining, paymentStatus } = getPaymentValues();
 
     setIsSavingLoading(true);
+
+    const syncDriverSelections = async (savedLoadingId: string) => {
+      const addaId = await loadCurrentAddaId();
+      return supabase.rpc("sync_loading_driver_selections", {
+        p_loading_id: Number(savedLoadingId),
+        p_adda_id: addaId,
+        p_driver_ids: driverIds,
+      } as never);
+    };
 
     if (editingLoadingId) {
       const { error } = await supabase
@@ -433,7 +462,6 @@ export default function LoadingPage() {
           loading_date: loadingDate,
           booking_id: bookingId,
           vehicle_id: vehicleId,
-          driver_id: driverId,
           route: route.trim(),
           advance_amount: advance,
           remaining_amount: remaining,
@@ -442,9 +470,8 @@ export default function LoadingPage() {
         .eq("id", editingLoadingId)
         .in("booking_id", tenantBookingIds);
 
-      setIsSavingLoading(false);
-
       if (error) {
+        setIsSavingLoading(false);
         console.error("Unable to update loading:", error);
         const backendMessage = String(error.message ?? "").toUpperCase();
         alert(backendMessage.includes("BILTY_FINANCIAL_FIELDS_LOCKED_AFTER_LOADING_MARGIN")
@@ -452,6 +479,20 @@ export default function LoadingPage() {
           : backendMessage.includes("LOADING_MARGIN_BOOKING_LINK_LOCKED") || backendMessage.includes("LOADING_MARGIN_RECOGNIZED_DELETE_BLOCKED")
             ? t("loadings.messages.marginSourceLocked")
             : t("common.messages.saveFailed"));
+        return;
+      }
+
+      let selectionError: { message?: string; code?: string } | null = null;
+      try {
+        const response = await syncDriverSelections(editingLoadingId);
+        selectionError = response.error;
+      } catch (error) {
+        selectionError = { message: error instanceof Error ? error.message : String(error) };
+      }
+      setIsSavingLoading(false);
+      if (selectionError) {
+        console.error("Unable to save all Loading drivers:", selectionError);
+        alert(t("drivers.assignment.selectionSaveFailed"));
         return;
       }
 
@@ -491,9 +532,8 @@ export default function LoadingPage() {
       return;
     }
 
-    setIsSavingLoading(false);
-
     if (createError) {
+      setIsSavingLoading(false);
       console.error("Unable to save loading:", createError);
       const backendMessage = String(createError.message ?? "").toUpperCase();
       const messageKey = backendMessage.includes("LOADING_MARGIN_BOOKING_ADDA_REQUIRED")
@@ -507,11 +547,66 @@ export default function LoadingPage() {
       return;
     }
 
+    if (createdLoadingId === null || !Number.isSafeInteger(Number(createdLoadingId))) {
+      setIsSavingLoading(false);
+      alert(t("common.messages.saveFailed"));
+      return;
+    }
+
     if (createdLoadingId !== null) setLoadingId(String(createdLoadingId));
 
+    let selectionError: { message?: string; code?: string } | null = null;
+    try {
+      const response = await syncDriverSelections(String(createdLoadingId));
+      selectionError = response.error;
+    } catch (error) {
+      selectionError = { message: error instanceof Error ? error.message : String(error) };
+    }
+    if (selectionError) {
+      setIsSavingLoading(false);
+      console.error("Loading was saved, but all driver selections could not be linked:", selectionError);
+      setEditingLoadingId(String(createdLoadingId));
+      alert(t("drivers.assignment.selectionSaveFailed"));
+      return;
+    }
+
+    setIsSavingLoading(false);
     alert(t("loadings.messages.savedSuccessfully"));
     await loadLoadings();
     resetLoadingForm();
+  }
+
+  async function handleVehicleChange(nextVehicleId: string) {
+    setVehicleId(nextVehicleId);
+    setDriverIds([]);
+    setAssignedDriverIds([]);
+    setAssignmentError("");
+    setIsLoadingAssignments(false);
+    const request = ++assignmentRequestSequence.current;
+    if (!nextVehicleId) return;
+    setIsLoadingAssignments(true);
+    try {
+      const addaId = await loadCurrentAddaId();
+      const { data, error } = await supabase
+        .from("driver_vehicle_assignments")
+        .select("driver_id")
+        .eq("adda_id", addaId)
+        .eq("vehicle_id", nextVehicleId)
+        .is("end_date", null)
+        .order("start_date", { ascending: true })
+        .order("driver_id", { ascending: true });
+      if (request !== assignmentRequestSequence.current) return;
+      if (error) throw error;
+      const assigned = Array.from(new Set((data ?? []).map((row) => String(row.driver_id))));
+      setAssignedDriverIds(assigned);
+      setDriverIds(initialVehicleDriverIds({ isEditing: false, assignedDriverIds: assigned }));
+    } catch (error) {
+      if (request !== assignmentRequestSequence.current) return;
+      console.error("Unable to load current vehicle drivers:", error);
+      setAssignmentError(t("drivers.assignment.assignmentLoadFailed"));
+    } finally {
+      if (request === assignmentRequestSequence.current) setIsLoadingAssignments(false);
+    }
   }
 
   async function handleAddItem() {
@@ -599,7 +694,7 @@ export default function LoadingPage() {
         loading.loading_date
       }\n${t("common.booking")}: ${loading.bookings?.booking_no ?? "-"}\n${t("common.vehicle")}: ${
         loading.vehicles?.vehicle_no ?? "-"
-      }\n${t("common.driver")}: ${loading.drivers?.name ?? "-"}\n${t("common.route")}: ${
+      }\n${t("common.driver")}: ${loadingDriverNames(loading)}\n${t("common.route")}: ${
         loading.route
       }\n${t("common.party")}: ${loading.bookings?.parties?.name ?? loading.bookings?.sender_name ?? "-"}\n${t("common.freight")}: ${loading.bookings?.freight ?? 0}\n${t("common.advance")}: ${
         loading.advance_amount ?? 0
@@ -620,7 +715,17 @@ export default function LoadingPage() {
     setLoadingDate(loading.loading_date ?? "");
     setBookingId(loading.booking_id ?? "");
     setVehicleId(String(loading.vehicle_id ?? ""));
-    setDriverId(String(loading.driver_id ?? ""));
+    const savedDriverIds = [...(loading.loading_driver_selections ?? [])]
+      .sort((left, right) => left.position - right.position)
+      .map((selection) => String(selection.driver_id));
+    setDriverIds(initialVehicleDriverIds({
+      isEditing: true,
+      savedDriverIds,
+      legacyDriverId: loading.driver_id,
+      assignedDriverIds: [],
+    }));
+    setAssignedDriverIds([]);
+    setAssignmentError("");
     setRoute(loading.route ?? "");
     setAdvanceAmount(String(loading.advance_amount ?? 0));
   }
@@ -840,7 +945,7 @@ export default function LoadingPage() {
               <div><strong>${label("common.booking")}:</strong> <span class="technical">${value(loading.bookings?.booking_no ?? "-")}</span></div>
               <div><strong>${label("common.party")}:</strong> ${value(loading.bookings?.parties?.name ?? loading.bookings?.sender_name ?? "-")}</div>
               <div><strong>${label("common.vehicle")}:</strong> <span class="technical">${value(loading.vehicles?.vehicle_no ?? "-")}</span></div>
-              <div><strong>${label("common.driver")}:</strong> ${value(loading.drivers?.name ?? "-")}</div>
+              <div><strong>${label("common.driver")}:</strong> ${value(loadingDriverNames(loading))}</div>
               <div><strong>${label("common.route")}:</strong> ${value(loading.route ?? "-")}</div>
               <div><strong>${label("common.freight")}:</strong> <span class="technical">${value(loading.bookings?.freight ?? 0)}</span></div>
               <div><strong>${label("common.advance")}:</strong> <span class="technical">${value(loading.advance_amount ?? 0)}</span></div>
@@ -900,7 +1005,7 @@ export default function LoadingPage() {
         { label: printLabel("common.booking"), value: printValue(loading.bookings?.booking_no) },
         { label: printLabel("common.party"), value: printValue(loading.bookings?.parties?.name ?? loading.bookings?.sender_name) },
         { label: printLabel("common.vehicle"), value: printValue(loading.vehicles?.vehicle_no) },
-        { label: printLabel("common.driver"), value: printValue(loading.drivers?.name) },
+        { label: printLabel("common.driver"), value: printValue(loadingDriverNames(loading)) },
         { label: printLabel("common.route"), value: printValue(loading.route) },
         { label: printLabel("common.freight"), value: printValue(loading.bookings?.freight) },
         { label: printLabel("common.advance"), value: printValue(loading.advance_amount) },
@@ -938,6 +1043,10 @@ export default function LoadingPage() {
               onChange={(event) => {
                 setSelectedAddaId(event.target.value);
                 setBookingId("");
+                setVehicleId("");
+                setDriverIds([]);
+                setAssignedDriverIds([]);
+                setAssignmentError("");
                 setLoadingId(null);
                 setEditingLoadingId(null);
                 setBookings([]);
@@ -968,9 +1077,12 @@ export default function LoadingPage() {
           }}
           bookings={bookings}
           vehicleId={vehicleId}
-          setVehicleId={setVehicleId}
-          driverId={driverId}
-          setDriverId={setDriverId}
+          setVehicleId={(value) => void handleVehicleChange(value)}
+          driverIds={driverIds}
+          assignedDriverIds={assignedDriverIds}
+          onDriverIdsChange={setDriverIds}
+          isLoadingAssignments={isLoadingAssignments}
+          assignmentError={assignmentError}
           route={route}
           setRoute={setRoute}
           advanceAmount={advanceAmount}

@@ -3,12 +3,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import PetrolPumpPaymentForm from "@/components/petrolPumpPayments/PetrolPumpPaymentForm";
 import PetrolPumpPaymentTable from "@/components/petrolPumpPayments/PetrolPumpPaymentTable";
+import VehicleDieselInstallmentSection from "@/components/petrolPumpPayments/VehicleDieselInstallmentSection";
 import { supabase } from "@/lib/supabase/client";
 import { useLanguage } from "@/contexts/LanguageContext";
 import ModulePageHeading from "@/components/shared/ModulePageHeading";
 import { getDeleteFailureKey, type DeleteRpcError } from "@/components/petrolPumpPayments/deleteError";
 import ManualDieselPaymentCorrectionModal from "@/components/petrolPumpPayments/ManualDieselPaymentCorrectionModal";
-import type { ManualDieselCorrectionHistoryView, ManualDieselLinkedPaymentView } from "@/components/petrolPumpPayments/manualDieselPaymentTypes";
+import type { ManualDieselCorrectionHistoryView, ManualDieselLinkedPaymentView, PetrolPumpDieselTargetPaymentView } from "@/components/petrolPumpPayments/manualDieselPaymentTypes";
 import { buildManualDieselCorrectionRpcPayload } from "@/lib/expenses/manualDieselPaymentCorrection";
 import { publishManualDieselPaymentCorrection } from "@/lib/expenses/manualDieselPaymentCorrectionEvents";
 import { resolvePetrolPumpTenantScope, isCurrentPetrolPumpRequest } from "@/components/petrolPumps/tenantScope";
@@ -90,6 +91,21 @@ type PetrolPumpPaymentDatabaseRow = {
   reference_no: string | null;
   remarks: string | null;
   created_at: string | null;
+};
+
+type PetrolPumpDieselTargetPaymentDatabaseRow = {
+  payment_id: number;
+  adda_id: string;
+  petrol_pump_id: string;
+  voucher_id: number;
+  vehicle_id: string;
+  diesel_entry_id: number;
+  entry_date: string;
+  amount: number | string;
+  payment_date: string;
+  payment_method: string;
+  reference_no: string | null;
+  remarks: string | null;
 };
 
 type ManualDieselInitialPaymentRow = {
@@ -192,6 +208,9 @@ export default function PetrolPumpPayments() {
     DieselEntryDatabaseRow[]
   >([]);
   const [payments, setPayments] = useState<PetrolPumpPaymentDatabaseRow[]>([]);
+  const [targetedDieselPayments, setTargetedDieselPayments] = useState<PetrolPumpDieselTargetPaymentView[]>([]);
+  const [targetProtectionReady, setTargetProtectionReady] = useState(false);
+  const [targetProtectionError, setTargetProtectionError] = useState("");
   const [manualDieselLinks, setManualDieselLinks] = useState<ManualDieselLinkedPaymentView[]>([]);
   const [correctionHistory, setCorrectionHistory] = useState<ManualDieselCorrectionHistoryView[]>([]);
   const [correctionSetupState, setCorrectionSetupState] = useState<"ready" | "not_deployed" | "error" | "needs_adda">("ready");
@@ -242,6 +261,9 @@ export default function PetrolPumpPayments() {
     setPumpRows([]);
     setDieselEntries([]);
     setPayments([]);
+    setTargetedDieselPayments([]);
+    setTargetProtectionReady(false);
+    setTargetProtectionError("");
     setManualDieselLinks([]);
     setCorrectionHistory([]);
     setIsLoading(true);
@@ -427,6 +449,9 @@ export default function PetrolPumpPayments() {
     setPumpRows([]);
     setDieselEntries([]);
     setPayments([]);
+    setTargetedDieselPayments([]);
+    setTargetProtectionReady(false);
+    setTargetProtectionError("");
     if (!profileReady) return;
     if (!tenantScope.allowed || !tenantScope.filterAddaId) {
       setErrorMessage(profileRole === "super_admin"
@@ -494,10 +519,53 @@ export default function PetrolPumpPayments() {
       scopedPayments.push(...page);
       if (page.length < 1000) break;
     }
+    let targetProtectionVerified = true;
+    let targetProtectionErrorMessage = "";
+    const targetRows: PetrolPumpDieselTargetPaymentDatabaseRow[] = [];
+    for (let offset = 0; ; offset += 1000) {
+      const targetResult = await supabase
+        .from("petrol_pump_payment_diesel_targets")
+        .select("payment_id,adda_id,petrol_pump_id,voucher_id,vehicle_id,diesel_entry_id,entry_date,amount,payment_date,payment_method,reference_no,remarks")
+        .eq("adda_id", tenantScope.filterAddaId)
+        .range(offset, offset + 999);
+      if (targetResult.error) {
+        console.error("Could not verify protected Diesel installment payment links; code:", targetResult.error.code ?? "unknown");
+        targetProtectionVerified = false;
+        targetProtectionErrorMessage = t("petrolPumpPayments.vehicleDiesel.protectionLoadFailed");
+        break;
+      }
+      const page = (targetResult.data ?? []) as PetrolPumpDieselTargetPaymentDatabaseRow[];
+      targetRows.push(...page);
+      if (page.length < 1000) break;
+    }
+    const vehicleIds = [...new Set(targetRows.map((row) => row.vehicle_id))];
+    const voucherIds = [...new Set(targetRows.map((row) => row.voucher_id))];
+    const [targetVehicles, targetVouchers] = await Promise.all([
+      vehicleIds.length
+        ? supabase.from("vehicles").select("id,vehicle_no").eq("adda_id", tenantScope.filterAddaId).in("id", vehicleIds)
+        : Promise.resolve({ data: [], error: null }),
+      voucherIds.length
+        ? supabase.from("expenses").select("id,expense_no").in("id", voucherIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+    const vehicleNames = new Map(((targetVehicles.data ?? []) as Array<{ id: string; vehicle_no: string | null }>).map((row) => [row.id, row.vehicle_no]));
+    const voucherNumbers = new Map(((targetVouchers.data ?? []) as Array<{ id: number; expense_no: string | null }>).map((row) => [row.id, row.expense_no]));
+    const sourceMetadataUnavailable = Boolean(targetVehicles.error || targetVouchers.error);
+    const resolvedTargetPayments = targetRows.map((row) => ({
+      paymentId: Number(row.payment_id), addaId: String(row.adda_id), petrolPumpId: String(row.petrol_pump_id),
+      vehicleId: String(row.vehicle_id), vehicleNo: vehicleNames.get(String(row.vehicle_id)) ?? null,
+      voucherId: Number(row.voucher_id), voucherNumber: voucherNumbers.get(Number(row.voucher_id)) ?? null,
+      dieselEntryId: Number(row.diesel_entry_id), dieselReference: `Diesel #${row.diesel_entry_id}`,
+      entryDate: String(row.entry_date), amount: toNumber(row.amount), paymentDate: String(row.payment_date),
+      paymentMethod: String(row.payment_method), referenceNo: row.reference_no, remarks: row.remarks,
+    }));
     if (!isCurrentPetrolPumpRequest(requestId, dataRequestRef.current)) return;
     setPumpRows(scopedPumps);
     setDieselEntries(scopedDiesel);
     setPayments(scopedPayments);
+    setTargetedDieselPayments(resolvedTargetPayments);
+    setTargetProtectionReady(targetProtectionVerified);
+    setTargetProtectionError(targetProtectionErrorMessage || (sourceMetadataUnavailable ? t("petrolPumpPayments.vehicleDiesel.sourceDetailsUnavailable") : ""));
     setIsLoading(false);
   }, [profileReady, profileRole, t, tenantScope]);
 
@@ -733,7 +801,8 @@ export default function PetrolPumpPayments() {
   }
 
   function handleEdit(row: PetrolPumpPaymentRow) {
-    if (!canUsePumpContext || !pumpRows.some((pump) => pump.id === row.petrolPumpId && pump.adda_id === tenantScope.filterAddaId)) return;
+    if (!targetProtectionReady || targetedDieselPayments.some((target) => target.paymentId === row.id)
+      || !canUsePumpContext || !pumpRows.some((pump) => pump.id === row.petrolPumpId && pump.adda_id === tenantScope.filterAddaId)) return;
     setEditingId(row.id);
     setPaymentDate(row.paymentDate);
     setPetrolPumpId(row.petrolPumpId);
@@ -745,7 +814,8 @@ export default function PetrolPumpPayments() {
   }
 
   async function handleDelete(row: PetrolPumpPaymentRow) {
-    if (!canUsePumpContext || !pumpRows.some((pump) => pump.id === row.petrolPumpId && pump.adda_id === tenantScope.filterAddaId)) return;
+    if (!targetProtectionReady || targetedDieselPayments.some((target) => target.paymentId === row.id)
+      || !canUsePumpContext || !pumpRows.some((pump) => pump.id === row.petrolPumpId && pump.adda_id === tenantScope.filterAddaId)) return;
     if (deleteInProgressRef.current) return;
     const confirmed = window.confirm(
       `${t("petrolPumpPayments.messages.deleteConfirm")} ${row.pumpName} (${formatAmount(row.amount)})?`
@@ -848,6 +918,9 @@ export default function PetrolPumpPayments() {
     setPumpRows([]);
     setDieselEntries([]);
     setPayments([]);
+    setTargetedDieselPayments([]);
+    setTargetProtectionReady(false);
+    setTargetProtectionError("");
     setSelectedCorrection(null);
     setManualDieselLinks([]);
     setCorrectionHistory([]);
@@ -901,6 +974,15 @@ export default function PetrolPumpPayments() {
         onCancelEdit={resetForm}
       />}
 
+      {targetProtectionError && <p role="status" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-semibold text-amber-900">{targetProtectionError}</p>}
+
+      {canUsePumpContext && <VehicleDieselInstallmentSection
+        key={tenantScope.filterAddaId ?? "no-adda"}
+        addaId={tenantScope.filterAddaId}
+        pumps={pumps.map((pump) => ({ id: pump.id, pumpName: pump.pumpName }))}
+        onSaved={loadInitialData}
+      />}
+
       <PetrolPumpPaymentTable
         rows={filteredRows}
         addaId={addaId}
@@ -913,6 +995,8 @@ export default function PetrolPumpPayments() {
         errorMessage={errorMessage}
         pumps={pumps}
         manualDieselLinks={manualDieselLinks}
+        targetedDieselPayments={targetedDieselPayments}
+        targetProtectionReady={targetProtectionReady}
         correctionHistory={correctionHistory}
         correctionSetupState={correctionSetupState}
         correctionLoadError={correctionLoadError}

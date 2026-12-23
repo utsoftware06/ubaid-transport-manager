@@ -37,7 +37,7 @@ export type LoadingRecord = {
   loading_date: string;
   booking_id: string | null;
   vehicle_id: string;
-  driver_id: string;
+  driver_id: string | null;
   route: string;
   advance_amount: number | null;
   remaining_amount: number | null;
@@ -48,6 +48,11 @@ export type LoadingRecord = {
   drivers?: {
     name: string;
   } | null;
+  loading_driver_selections?: Array<{
+    driver_id: string;
+    position: number;
+    drivers?: { name: string } | Array<{ name: string }> | null;
+  }>;
   bookings?: Omit<LoadingBooking, "id"> | null;
   loading_items?: LoadingItem[];
 };

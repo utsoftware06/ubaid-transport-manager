@@ -32,7 +32,7 @@ const context = (overrides = {}) => ({
   ...overrides,
 });
 const migration = fs.readFileSync(
-  path.join(root, "supabase", "migrations", "202612090001_petrol_pump_tenant_ownership.sql"),
+  path.join(root, "supabase", "migrations", "202612090002_petrol_pump_tenant_ownership.sql"),
   "utf8"
 );
 const pumpsUi = fs.readFileSync(
@@ -47,6 +47,11 @@ const paymentsUi = fs.readFileSync(
 function expectMigration(pattern, label) {
   assert.ok(pattern.test(migration), `migration contract missing: ${label}`);
 }
+
+assert.doesNotMatch(migration, /pg_catalog\.coalesce\s*\(/i,
+  "COALESCE is used as PostgreSQL special syntax, not a schema-qualified function");
+expectMigration(/pg_catalog\.lower\(COALESCE\(qual,''\)\)/i, "valid normalization of the existing SELECT policy expression");
+expectMigration(/pg_catalog\.lower\(COALESCE\(with_check,''\)\)/i, "valid normalization of the existing WITH CHECK policy expression");
 
 const addaAScope = resolvePetrolPumpTenantScope(context());
 assert.equal(addaAScope.allowed, true);

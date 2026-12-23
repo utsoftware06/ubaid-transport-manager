@@ -96,6 +96,16 @@ export default function LoadingTable({
             )}
 
             {!isLoading && visibleLoadings.map((loading) => {
+              const selectedDriverNames = [...(loading.loading_driver_selections ?? [])]
+                .sort((left, right) => left.position - right.position)
+                .flatMap((selection) => {
+                  const relation = selection.drivers;
+                  const driver = Array.isArray(relation) ? relation[0] : relation;
+                  return driver?.name ? [driver.name] : [];
+                });
+              const driverNames = selectedDriverNames.length > 0
+                ? selectedDriverNames.join(", ")
+                : loading.drivers?.name ?? "-";
               const items = loading.loading_items ?? [];
               const rows =
                 items.length > 0
@@ -151,7 +161,7 @@ export default function LoadingTable({
                           rowSpan={rowSpan}
                           className="border-e border-gray-200 p-3 align-top font-semibold text-gray-900"
                         >
-                          {loading.drivers?.name ?? "-"}
+                          {driverNames}
                         </td>
 
                         <td

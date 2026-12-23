@@ -15,7 +15,12 @@ const compiledTranslations = ts.transpileModule(translationsSource, { compilerOp
 const compiledTranslationsModule = { exports: {} };
 new Function("module", "exports", compiledTranslations)(compiledTranslationsModule, compiledTranslationsModule.exports);
 const salaryUiSource = fs.readFileSync(path.join(__dirname, "..", "src", "components", "drivers", "DriverSalaryAccount.tsx"), "utf8");
-const salaryTranslationKeys = new Set([...salaryUiSource.matchAll(/t\(["'](drivers\.account\.[^"']+)["']/g)].map((match) => match[1]));
+const manualVoucherSalaryUiSource = fs.readFileSync(path.join(__dirname, "..", "src", "components", "expenses", "ManualVoucherDriverSalaryComposer.tsx"), "utf8");
+const salaryTranslationKeys = new Set([
+  ...[...salaryUiSource.matchAll(/t\(["'](drivers\.account\.[^"']+)["']/g)].map((match) => match[1]),
+  ...[...manualVoucherSalaryUiSource.matchAll(/t\(["']((?:drivers\.account|expenses\.manual\.driverSalary|expenses\.driverLink)\.[^"']+)["']/g)].map((match) => match[1]),
+  "common.paymentStatus.paid", "common.paymentStatus.partial", "common.paymentStatus.unpaid",
+]);
 const hasTranslation = (value, key) => key.split(".").every((part) => { value = value?.[part]; return value !== undefined; });
 const missingSalaryTranslations = [...salaryTranslationKeys].flatMap((key) => ["en", "ur"].filter((language) => !hasTranslation(compiledTranslationsModule.exports.translations[language], key)).map((language) => `${language}:${key}`));
 assert.deepEqual(missingSalaryTranslations, [], "static Driver Salary labels exist in both languages");
@@ -53,6 +58,18 @@ assert.deepEqual(report.allocations, [
   { vehicleId: "truck-b", dutyDayWeight: 1.5, paidLeaveDayWeight: 1, weight: 2.5 },
 ]);
 assert.equal(report.allocations.reduce((sum, row) => sum + row.weight, 0), report.payableDays, "resolved vehicle weights equal payable calendar days");
+
+const unpaidLeaveAndDuty = buildMonthlyDutySnapshot({
+  periodStart: "2026-10-01",
+  periodEnd: "2026-10-31",
+  sources: [{ date: "2026-10-05", vehicleId: "truck-a", source: "loading" }],
+  leaves: [
+    { startDate: "2026-10-05", endDate: "2026-10-05", type: "personal", status: "rejected" },
+    { startDate: "2026-10-06", endDate: "2026-10-06", type: "adda", status: "pending" },
+  ],
+});
+assert.equal(unpaidLeaveAndDuty.unpaidLeaveDays, 1, "unapproved leave overlapping recorded duty is not counted as an unpaid absence; no-duty leave is");
+assert.equal(unpaidLeaveAndDuty.payableDays, 1, "unpaid leave summary does not alter duty-based payable days");
 
 const overlappingLeaves = buildMonthlyDutySnapshot({
   periodStart: "2026-10-01",
@@ -174,6 +191,9 @@ assert.doesNotMatch(salaryUiSource, /sync_voucher_driver_earnings|INSERT INTO pu
 const generateRpc = migration.slice(migration.indexOf("CREATE FUNCTION public.generate_driver_monthly_salary("), migration.indexOf("CREATE FUNCTION public.update_driver_salary_payable_days("));
 assert.match(generateRpc, /p_adda_id IS DISTINCT FROM public\.current_user_adda_id\(\)/, "salary generation checks selected Adda before returning an existing run");
 assert.ok(generateRpc.indexOf("DRIVER_MONTHLY_SALARY_ADDA_FORBIDDEN") < generateRpc.indexOf("SELECT r.id,r.request_hash"), "cross-tenant replay is rejected before idempotent lookup");
+assert.match(migration, /CONSTRAINT driver_salary_runs_month_key UNIQUE\(driver_id,salary_month\)/, "a Driver can have only one monthly salary run per month");
+assert.ok(generateRpc.indexOf("pg_advisory_xact_lock") < generateRpc.indexOf("SELECT r.id,r.request_hash"), "concurrent monthly generation retries serialize before checking the existing run");
+assert.match(generateRpc, /IF existing_request_hash IS DISTINCT FROM request_hash THEN[\s\S]*?DRIVER_MONTHLY_SALARY_PERIOD_ALREADY_GENERATED_DIFFERENT_REQUEST[\s\S]*?RETURN run_id;/, "an identical retry reuses its run and a changed request cannot create a second run");
 assert.match(generateRpc, /DRIVER_MONTHLY_SALARY_LEAVE_VEHICLE_UNRESOLVED/, "salary generation rejects any unmapped approved leave date");
 assert.match(generateRpc, /IF pg_catalog\.jsonb_array_length\(allocation\)=0 THEN[\s\S]*?DRIVER_MONTHLY_SALARY_NO_VEHICLE_ALLOCATION/, "generation requires a real Vehicle allocation when no duty or mapped leave exists");
 assert.doesNotMatch(generateRpc, /INSERT INTO public\.(?:vouchers|voucher_driver_earnings|expenses|cashbook_entries)/i, "salary generation does not invent a Voucher, duplicate expense, or Cashbook event");
@@ -181,6 +201,11 @@ assert.match(salaryUiSource, /salaryPreview\.duty_days === 0 && salaryPreview\.p
 assert.match(salaryUiSource, /salaryPreview\.unresolved_paid_leave_dates\.length > 0/, "UI blocks generation until approved leave Vehicle mappings are resolved");
 assert.match(salaryUiSource, /assign_driver_salary_leave_vehicle/, "authorized UI can save a same-Adda Vehicle mapping for an approved leave record");
 assert.match(salaryUiSource, /leaveVehicleSelections\[leave\.id\]/, "leave review and unresolved-mapping controls carry explicit selection");
+assert.match(manualVoucherSalaryUiSource, /setPreviewState\(\{ scope: previewScope, data: \{ \.\.\.preview, existing_run_id: runId \} \}\)/, "successful monthly generation marks the preview as an existing run before allocation lookup or Voucher attachment");
+assert.match(manualVoucherSalaryUiSource, /disabled=\{disabled \|\| busy \|\| !preview \|\| !!previewError \|\| !!preview\.existing_run_id/, "the Manual Voucher composer cannot generate again after receiving a run ID");
+const manualSaveFlow = voucherPageSource.slice(voucherPageSource.indexOf('if (voucherMode === "manual")'), voucherPageSource.indexOf("let effectiveLoadings = selectedLoadings"));
+assert.ok(manualSaveFlow.indexOf("setEditingId(savedId)") < manualSaveFlow.indexOf('"sync_voucher_driver_earnings"')
+  && manualSaveFlow.indexOf('"sync_voucher_driver_earnings"') < manualSaveFlow.indexOf("resetForm()"), "a failed salary attachment keeps the saved draft Voucher ID and selection available for retry");
 const sourceFiles = (directory) => fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
   const resolved = path.join(directory, entry.name);
   return entry.isDirectory() ? sourceFiles(resolved) : /\.(?:ts|tsx|js|jsx)$/.test(entry.name) ? [resolved] : [];
@@ -188,7 +213,10 @@ const sourceFiles = (directory) => fs.readdirSync(directory, { withFileTypes: tr
 const saveDriverEarningCallers = sourceFiles(path.join(__dirname, "..", "src"))
   .filter((file) => fs.readFileSync(file, "utf8").includes('.rpc("save_driver_earning"'))
   .map((file) => path.relative(path.join(__dirname, ".."), file).replaceAll(path.sep, "/"));
-assert.deepEqual(saveDriverEarningCallers, ["src/components/drivers/DriverSalaryAccount.tsx"], "legacy generic earning RPC has one in-repo caller");
+assert.deepEqual(saveDriverEarningCallers, [
+  "src/components/drivers/DriverSalaryAccount.tsx",
+  "src/components/expenses/ManualVoucherDriverSalaryComposer.tsx",
+], "the existing Salary Account and Manual Voucher composer are the only generic earning RPC callers");
 const monthlyGenerateAt = salaryUiSource.indexOf('.rpc("generate_driver_monthly_salary"');
 const genericEarningAt = salaryUiSource.indexOf('.rpc("save_driver_earning"');
 assert.ok(monthlyGenerateAt >= 0 && genericEarningAt > monthlyGenerateAt
@@ -289,4 +317,91 @@ assert.match(summaryVerify, /SALARY_TRIGGER_CONTRACT/);
 assert.match(summaryVerify, /driver_salary_runs_leave_days_check/);
 assert.match(summaryVerify, /service_role_execute/);
 
-console.log("PASS: fixed-30 proration; date-only boundaries; duty/leave source dedupe; explicit leave-Vehicle precedence and ambiguous fallback rejection; per-type salary allocation and exact-cent totals; generic save_driver_earning caller separation; verifier/preflight/ACL contract markers; English/Urdu labels. Database authorization/accounting behavior remains untested.");
+const activityDateMigration = fs.readFileSync(path.join(__dirname, "..", "supabase", "migrations", "202612120002_driver_monthly_salary_activity_dates.sql"), "utf8");
+const activitySnapshotStart = activityDateMigration.indexOf("CREATE OR REPLACE FUNCTION public.ut_driver_monthly_salary_snapshot(");
+const activitySnapshotEnd = activityDateMigration.indexOf("$function$;", activitySnapshotStart);
+assert.ok(activitySnapshotStart >= 0 && activitySnapshotEnd > activitySnapshotStart, "activity-date migration defines a complete snapshot function");
+const activitySnapshotFunction = activityDateMigration.slice(activitySnapshotStart, activitySnapshotEnd + "$function$;".length);
+const activityPreflight = activityDateMigration.slice(0, activityDateMigration.indexOf('CREATE TEMP TABLE pg_temp.driver_monthly_activity_snapshot'));
+for (const relation of [
+  'profiles', 'addas', 'drivers', 'loadings', 'vehicles', 'bookings', 'manual_voucher_details',
+  'expenses', 'driver_salary_leave_periods', 'driver_vehicle_assignments', 'driver_salary_runs',
+]) {
+  assert.ok(activityPreflight.includes(`to_regclass('public.${relation}')`),
+    `activity-date preflight checks relation public.${relation}`);
+}
+const activityDependencies = [
+  "('profiles','id','uuid')", "('profiles','is_active','bool')", "('addas','id','uuid')",
+  "('drivers','id','uuid')", "('drivers','adda_id','uuid')", "('drivers','monthly_salary','numeric')",
+  "('loadings','driver_id','uuid')", "('loadings','loading_date','date')", "('loadings','vehicle_id','uuid')", "('loadings','booking_id','uuid')",
+  "('vehicles','id','uuid')", "('vehicles','adda_id','uuid')", "('bookings','id','uuid')", "('bookings','adda_id','uuid')",
+  "('manual_voucher_details','voucher_id','int8')", "('manual_voucher_details','adda_id','uuid')",
+  "('manual_voucher_details','driver_id','uuid')", "('manual_voucher_details','vehicle_id','uuid')",
+  "('manual_voucher_details','voucher_date','date')", "('manual_voucher_details','departure_date','date')",
+  "('manual_voucher_details','arrival_date','date')", "('manual_voucher_details','status','text')",
+  "('expenses','id','int8')", "('expenses','voucher_source','text')", "('expenses','archived_at','timestamptz')",
+  "('driver_salary_leave_periods','id','uuid')", "('driver_salary_leave_periods','leave_type','text')",
+  "('driver_salary_leave_periods','approval_status','text')", "('driver_salary_leave_periods','vehicle_id','uuid')",
+  "('driver_salary_leave_periods','reviewed_at','timestamptz')", "('driver_salary_leave_periods','created_at','timestamptz')",
+  "('driver_salary_leave_periods','start_date','date')", "('driver_salary_leave_periods','end_date','date')",
+  "('driver_salary_leave_periods','driver_id','uuid')", "('driver_salary_leave_periods','adda_id','uuid')",
+  "('driver_vehicle_assignments','adda_id','uuid')", "('driver_vehicle_assignments','driver_id','uuid')",
+  "('driver_vehicle_assignments','vehicle_id','uuid')", "('driver_vehicle_assignments','start_date','date')",
+  "('driver_vehicle_assignments','end_date','date')", "('driver_salary_runs','id','uuid')",
+  "('driver_salary_runs','driver_id','uuid')", "('driver_salary_runs','salary_month','date')",
+  "('driver_salary_runs','payable_days','int4')", "('driver_salary_runs','basic_salary','numeric')",
+  "('driver_salary_runs','net_payable','numeric')",
+];
+for (const dependency of activityDependencies) {
+  assert.ok(activityPreflight.includes(dependency), `activity-date preflight checks ${dependency}`);
+}
+for (const helper of ['auth.uid()', 'public.current_user_role()', 'public.is_super_admin()', 'public.current_user_adda_id()']) {
+  const qualifiedHelper = helper.replace('.', '\\.');
+  assert.match(activityPreflight, new RegExp(`to_regprocedure\\('${qualifiedHelper.replace('()', '\\(\\)')}'\\)`),
+    `activity-date preflight checks helper ${helper}`);
+}
+assert.match(activityDateMigration, /One-shot migration by design:[\s\S]*?apply exactly once through the Supabase migration/);
+assert.match(activityPreflight, /DRIVER_MONTHLY_ACTIVITY_DUTY_DATES_ALREADY_APPLIED_USE_MIGRATION_LEDGER/,
+  'direct replay after replacement fails closed and points to migration-ledger tracking');
+assert.match(activityDateMigration, /loading_row\.loading_date BETWEEN month_start AND salary_window_end/, "Loading duty uses its saved date within the fixed 30-day window");
+assert.match(activityDateMigration, /detail_row\.status='finalized'/, "only finalized Manual Vouchers supply duty dates");
+assert.match(activityDateMigration, /pg_catalog\.generate_series\([\s\S]*?detail_row\.departure_date[\s\S]*?detail_row\.arrival_date[\s\S]*?INTERVAL '1 day'/, "Manual Voucher date ranges contribute inclusive calendar dates");
+assert.match(activityDateMigration, /SELECT DISTINCT duty_date,vehicle_id FROM duty_source/, "duplicate Loading/Voucher rows on a vehicle-date do not duplicate its allocation weight");
+assert.match(activityDateMigration, /SELECT DISTINCT duty_date FROM vehicle_days/, "one calendar date counts once even when multiple Vehicles were worked");
+assert.match(activityDateMigration, /salary_window_end:=LEAST\(month_end,\(month_start\+29\)\)/, "the existing fixed-30-day payroll window remains bounded");
+assert.match(activityDateMigration, /COALESCE\(leave_row\.saved_vehicle_id,[\s\S]*?assignment_row\.vehicle_count=1/, "saved approved-leave Vehicle mapping remains authoritative; assignment history is only an unambiguous fallback");
+assert.match(activityDateMigration, /DRIVER_MONTHLY_SALARY_SOURCE_TENANT_INTEGRITY_FAILED/);
+assert.match(activityDateMigration, /actor_id uuid:=auth\.uid\(\)/, "snapshot retains the authenticated actor check");
+assert.match(activityDateMigration, /role_name text:=public\.current_user_role\(\)/, "snapshot retains the existing role helper");
+assert.match(activityDateMigration, /profile_row\.id=actor_id AND profile_row\.is_active=true/, "snapshot retains active-profile validation");
+assert.match(activityDateMigration, /p_adda_id IS DISTINCT FROM public\.current_user_adda_id\(\)/, "snapshot retains Adda tenant isolation");
+assert.match(activityDateMigration, /CREATE OR REPLACE FUNCTION public\.ut_driver_monthly_salary_snapshot/);
+assert.match(activityDateMigration, /preview_source_hash[\s\S]*?generate_source_hash/);
+assert.match(activityDateMigration, /proowner,procedure_row\.proacl[\s\S]*?proconfig,procedure_row\.prosecdef/);
+assert.match(activityDateMigration, /before_row\.proowner[\s\S]*?before_row\.proacl[\s\S]*?before_row\.proconfig[\s\S]*?before_row\.prosecdef/,
+  "activity-date migration verifies owner, grants, search_path, and SECURITY DEFINER remain unchanged");
+assert.match(activityDateMigration, /DRIVER_MONTHLY_ACTIVITY_DUTY_DATES_RPC_SECURITY_CONTRACT_MISMATCH/);
+assert.match(activityDateMigration, /DRIVER_MONTHLY_ACTIVITY_DUTY_DATES_SNAPSHOT_CALL_CHAIN_MISMATCH/);
+assert.match(activityDateMigration, /(^|\r?\n)BEGIN;[\s\S]*?COMMIT;\s*$/);
+assert.doesNotMatch(activitySnapshotFunction, /assignment_vehicle_days/, "assignment intervals do not create salary duty dates");
+
+const activityFixture = buildMonthlyDutySnapshot({
+  periodStart: "2026-10-01",
+  periodEnd: "2026-10-31",
+  sources: [
+    { date: "2026-10-04", vehicleId: "truck-a", source: "loading" },
+    { date: "2026-10-04", vehicleId: "truck-a", source: "loading" },
+    { date: "2026-10-04", vehicleId: "truck-b", source: "manual_voucher", finalized: true },
+    { date: "2026-10-05", vehicleId: "truck-b", source: "manual_voucher", finalized: false },
+    { date: "2026-10-06", vehicleId: "truck-b", source: "manual_voucher", finalized: true },
+  ],
+  leaves: [],
+});
+assert.equal(activityFixture.dutyDays, 2, "actual Loading/Manual Voucher source dates deduplicate across sources and Vehicles");
+assert.deepEqual(activityFixture.dutyDates, ["2026-10-04", "2026-10-06"], "non-finalized Vouchers do not contribute duty dates");
+assert.deepEqual(activityFixture.allocations, [
+  { vehicleId: "truck-a", dutyDayWeight: 0.5, paidLeaveDayWeight: 0, weight: 0.5 },
+  { vehicleId: "truck-b", dutyDayWeight: 1.5, paidLeaveDayWeight: 0, weight: 1.5 },
+], "a date worked on two Vehicles splits its weight without creating a second payable date");
+
+console.log("PASS: fixed-30 proration; date-only boundaries; source-date dedupe; explicit leave-Vehicle precedence and ambiguous fallback rejection; per-type salary allocation and exact-cent totals; activity-date migration contract; verifier/preflight/ACL contract markers; English/Urdu labels. Database authorization/accounting behavior remains untested.");

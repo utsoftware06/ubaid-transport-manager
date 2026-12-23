@@ -407,6 +407,55 @@ export default function PetrolPumps() {
     };
 
     try {
+      // Diagnostic only: verify the live authenticated session against the same
+      // database permission function used by the petrol_pumps INSERT policy.
+      const { data: authData, error: authError } = await supabase.auth.getUser();
+      const actorId = authData.user?.id ?? null;
+
+      const { data: permission, error: permissionError } = await supabase.rpc(
+        "ut_can_manage_petrol_pump_adda",
+        { p_adda_id: scope.filterAddaId }
+      );
+
+      let liveProfile: ProfileContext | null = null;
+      let liveProfileError: string | null = null;
+      if (actorId) {
+        const { data: profile, error } = await supabase
+          .from("profiles")
+          .select("role,adda_id,is_active")
+          .eq("id", actorId)
+          .maybeSingle();
+        liveProfile = profile as ProfileContext | null;
+        liveProfileError = error?.message ?? null;
+      }
+
+      console.info("PETROL PUMP SAVE DIAGNOSTIC", {
+        actorId,
+        authError: authError?.message ?? null,
+        profile: liveProfile,
+        profileError: liveProfileError,
+        scopeRole: scope.role,
+        scopeAddaId: scope.filterAddaId,
+        permission,
+        permissionError: permissionError?.message ?? null,
+        editingId,
+      });
+
+      if (authError || !actorId || permissionError || permission !== true) {
+        console.error("Petrol pump permission precheck failed", {
+          authError,
+          actorId,
+          permission,
+          permissionError,
+          scopeAddaId: scope.filterAddaId,
+        });
+        alert("Petrol Pump permission check failed. Please share the Console error with support.");
+        return;
+      }
+
+      // INSERT intentionally does not request a returned row. The INSERT
+      // policy authorizes creation; asking PostgREST to return the new row
+      // also invokes the separate SELECT policy and can reject the response.
       const result = editingId
         ? await supabase
             .from("petrol_pumps")
@@ -417,11 +466,9 @@ export default function PetrolPumps() {
             .maybeSingle()
         : await supabase
             .from("petrol_pumps")
-            .insert({ ...payload, adda_id: scope.filterAddaId })
-            .select("id")
-            .maybeSingle();
+            .insert({ ...payload, adda_id: scope.filterAddaId });
 
-      if (result.error || !result.data) {
+      if (result.error || (Boolean(editingId) && !result.data)) {
         console.error("Failed to save petrol pump:", result.error);
         alert(t("petrolPumps.messages.saveFailed"));
         return;

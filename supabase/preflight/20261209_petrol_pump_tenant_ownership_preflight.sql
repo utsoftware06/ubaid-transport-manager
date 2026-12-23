@@ -1,4 +1,4 @@
--- READ ONLY: preflight for 202612090001_petrol_pump_tenant_ownership.sql.
+-- READ ONLY: preflight for 202612090002_petrol_pump_tenant_ownership.sql.
 -- Run before the migration. Unresolved pump records are reported, not assigned.
 WITH
 required_columns(table_name,column_name,expected_type) AS (

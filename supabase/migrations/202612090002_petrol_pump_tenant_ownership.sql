@@ -153,10 +153,10 @@ BEGIN
          AND cmd='ALL' AND permissive='PERMISSIVE'
          AND roles=ARRAY['authenticated']::name[]
          AND pg_catalog.regexp_replace(
-           pg_catalog.lower(pg_catalog.coalesce(qual,'')), '[[:space:]()]','','g'
+            pg_catalog.lower(COALESCE(qual,'')), '[[:space:]()]','','g'
          )='true'
          AND pg_catalog.regexp_replace(
-           pg_catalog.lower(pg_catalog.coalesce(with_check,'')), '[[:space:]()]','','g'
+            pg_catalog.lower(COALESCE(with_check,'')), '[[:space:]()]','','g'
          )='true'
      ) THEN
     RAISE EXCEPTION 'PETROL_PUMP_TENANT_SHARED_POLICY_BASELINE_DRIFT';

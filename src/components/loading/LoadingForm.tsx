@@ -5,6 +5,7 @@ import type {
 } from "@/types/loading";
 import { useLanguage } from "@/contexts/LanguageContext";
 import VoiceTypingField from "@/components/shared/VoiceTypingField";
+import VehicleAssignedDriverSelector from "@/components/drivers/VehicleAssignedDriverSelector";
 
 type LoadingFormProps = {
   loadingNo: string;
@@ -16,8 +17,11 @@ type LoadingFormProps = {
   bookings: Booking[];
   vehicleId: string;
   setVehicleId: (value: string) => void;
-  driverId: string;
-  setDriverId: (value: string) => void;
+  driverIds: string[];
+  assignedDriverIds: string[];
+  onDriverIdsChange: (value: string[]) => void;
+  isLoadingAssignments?: boolean;
+  assignmentError?: string;
   route: string;
   setRoute: (value: string) => void;
   advanceAmount: string;
@@ -44,8 +48,11 @@ export default function LoadingForm({
   bookings,
   vehicleId,
   setVehicleId,
-  driverId,
-  setDriverId,
+  driverIds,
+  assignedDriverIds,
+  onDriverIdsChange,
+  isLoadingAssignments = false,
+  assignmentError = "",
   route,
   setRoute,
   advanceAmount,
@@ -183,27 +190,17 @@ export default function LoadingForm({
           </select>
         </div>
 
-        <div>
-          <label
-            htmlFor="driver"
-            className="mb-2 block text-sm font-bold text-gray-900"
-          >
-            {t("common.driver")}
-          </label>
-          <select
-            id="driver"
-            value={driverId}
-            onChange={(event) => setDriverId(event.target.value)}
+        <div className="md:col-span-2">
+          <VehicleAssignedDriverSelector
+            drivers={drivers}
+            selectedIds={driverIds}
+            assignedIds={assignedDriverIds}
+            onChange={onDriverIdsChange}
             disabled={isSaving}
-            className="w-full rounded-lg border border-gray-300 bg-white p-3 font-medium text-gray-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100 disabled:cursor-not-allowed disabled:bg-white disabled:text-gray-900 disabled:opacity-100"
-          >
-            <option value="">{t("loadings.selectDriver")}</option>
-            {drivers.map((driver) => (
-              <option key={driver.id} value={driver.id}>
-                {driver.name}
-              </option>
-            ))}
-          </select>
+            loading={isLoadingAssignments}
+            error={assignmentError}
+            required
+          />
         </div>
 
 

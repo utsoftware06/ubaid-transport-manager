@@ -83,35 +83,16 @@ export function buildMonthlyDutySnapshot(input: {
     .toISOString().slice(0, 10);
   const allowedDates = new Set(enumerateDateOnlyRange(input.periodStart, salaryWindowEnd));
   const vehicleDays = new Map<string, Set<string>>();
-  const assignedDates = new Set<string>();
   const dutyDates = new Set<string>();
 
-  if (input.assignments !== undefined) {
-    for (const assignment of input.assignments) {
-      if (!assignment.vehicleId) continue;
-      const first = assignment.startDate < input.periodStart ? input.periodStart : assignment.startDate;
-      const lastValue = assignment.endDate ?? salaryWindowEnd;
-      const last = lastValue > salaryWindowEnd ? salaryWindowEnd : lastValue;
-      if (last < first) continue;
-      for (const date of enumerateDateOnlyRange(first, last)) {
-        if (!allowedDates.has(date)) continue;
-        assignedDates.add(date);
-        const dates = vehicleDays.get(assignment.vehicleId) ?? new Set<string>();
-        dates.add(date);
-        vehicleDays.set(assignment.vehicleId, dates);
-      }
-    }
-    for (const date of assignedDates) dutyDates.add(date);
-  } else {
-    for (const source of input.sources) {
-      if (!allowedDates.has(source.date) || !source.vehicleId) continue;
-      if (source.source === "manual_voucher" && source.finalized !== true) continue;
-      parseDateOnly(source.date);
-      dutyDates.add(source.date);
-      const dates = vehicleDays.get(source.vehicleId) ?? new Set<string>();
-      dates.add(source.date);
-      vehicleDays.set(source.vehicleId, dates);
-    }
+  for (const source of input.sources) {
+    if (!allowedDates.has(source.date) || !source.vehicleId) continue;
+    if (source.source === "manual_voucher" && source.finalized !== true) continue;
+    parseDateOnly(source.date);
+    dutyDates.add(source.date);
+    const dates = vehicleDays.get(source.vehicleId) ?? new Set<string>();
+    dates.add(source.date);
+    vehicleDays.set(source.vehicleId, dates);
   }
 
   const approvedLeaveByDate = new Map<string, DriverLeavePeriod & { order: number }>();
@@ -131,14 +112,13 @@ export function buildMonthlyDutySnapshot(input: {
   }
 
   const paidLeaveDates = [...approvedLeaveByDate.keys()]
-    .filter((date) => input.assignments !== undefined ? (assignedDates.has(date) || !!approvedLeaveByDate.get(date)?.vehicleId) : !dutyDates.has(date))
+    .filter((date) => !dutyDates.has(date))
     .sort();
-  const unpaidAbsenceDates = new Set([...unpaidLeaveDates].filter((date) =>
-    (input.assignments !== undefined ? assignedDates.has(date) : dutyDates.has(date)) && !approvedLeaveByDate.has(date)));
-  if (input.assignments !== undefined) {
-    for (const date of unpaidAbsenceDates) dutyDates.delete(date);
-    for (const date of paidLeaveDates) dutyDates.delete(date);
-  }
+  // Match the protected payroll snapshot: duty comes only from recorded
+  // Loading/finalized Voucher dates. Assignments can resolve a leave Vehicle,
+  // but do not create duty or salary days.
+  const unpaidLeaveDayCountDates = new Set([...unpaidLeaveDates].filter((date) =>
+    !dutyDates.has(date) && !approvedLeaveByDate.has(date)));
 
   const unresolvedPaidLeaveDates: Array<{ date: string; leaveType: "personal" | "adda"; leaveId?: string }> = [];
   const paidLeaveVehicleByDate = new Map<string, string>();
@@ -155,14 +135,13 @@ export function buildMonthlyDutySnapshot(input: {
     paidLeaveVehicleByDate.set(date, vehicleId);
   }
 
-  const calendarDays = allowedDates.size;
-  const fullMonthAssigned = input.assignments !== undefined && assignedDates.size === calendarDays;
   const actualDutyDays = dutyDates.size;
-  const actualPaidLeaveDays = paidLeaveVehicleByDate.size;
-  const payableDays = fullMonthAssigned
-    ? Math.max(30 - unpaidAbsenceDates.size, 0)
-    : Math.min(30, actualDutyDays + actualPaidLeaveDays);
-  const dutyDays = Math.max(payableDays - actualPaidLeaveDays, 0);
+  // Count approved leave dates as payable in the preview even when their
+  // Vehicle mapping is unresolved; generation separately blocks unresolved
+  // dates until an authorized Vehicle mapping is saved.
+  const actualPaidLeaveDays = paidLeaveDates.length;
+  const payableDays = Math.min(30, actualDutyDays + actualPaidLeaveDays);
+  const dutyDays = actualDutyDays;
   const weights = new Map<string, { dutyDayWeight: number; paidLeaveDayWeight: number }>();
   const sourcesPerDate = new Map<string, Set<string>>();
   for (const [vehicleId, dates] of vehicleDays) {
@@ -202,7 +181,7 @@ export function buildMonthlyDutySnapshot(input: {
     paidLeaveDays: actualPaidLeaveDays,
     paidPersonalLeaveDays: paidLeaveRecords.filter((leave) => leave.type === "personal").length,
     paidAddaLeaveDays: paidLeaveRecords.filter((leave) => leave.type === "adda").length,
-    unpaidLeaveDays: unpaidAbsenceDates.size,
+    unpaidLeaveDays: unpaidLeaveDayCountDates.size,
     payableDays,
     dutyDates: [...dutyDates].sort(),
     paidLeaveDates,

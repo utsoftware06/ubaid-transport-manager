@@ -6,6 +6,8 @@ import VoiceTypingField from "@/components/shared/VoiceTypingField";
 
 export type VoucherDriverEarningOption = {
   id: string;
+  addaId: string;
+  salaryRunId: string | null;
   driverId: string;
   driverName: string;
   salaryDate: string;
@@ -30,6 +32,8 @@ type Props = {
   entries: VoucherDriverEarningOption[];
   selectedIds: string[];
   onChange: (ids: string[]) => void;
+  loading?: boolean;
+  error?: string;
 };
 
 function monthLabel(value: string) {
@@ -39,7 +43,7 @@ function monthLabel(value: string) {
     .format(new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, 1)));
 }
 
-export default function VoucherDriverEarningSelector({ entries, selectedIds, onChange }: Props) {
+export default function VoucherDriverEarningSelector({ entries, selectedIds, onChange, loading = false, error = "" }: Props) {
   const { t, dir } = useLanguage();
   const [search, setSearch] = useState("");
   const rows = useMemo(() => {
@@ -66,7 +70,11 @@ export default function VoucherDriverEarningSelector({ entries, selectedIds, onC
         className="mt-4 w-full rounded-lg border border-gray-300 bg-white px-3 py-3 font-semibold text-gray-900"
       /></VoiceTypingField>
       <div className="mt-3 max-h-72 overflow-y-auto rounded-lg border bg-white">
-        {rows.length === 0 ? (
+        {error ? (
+          <p role="alert" className="p-5 text-center font-semibold text-red-700">{error}</p>
+        ) : loading ? (
+          <p role="status" className="p-5 text-center font-semibold">{t("common.loading")}</p>
+        ) : rows.length === 0 ? (
           <p className="p-5 text-center font-semibold">{t("expenses.driverLink.empty")}</p>
         ) : rows.map((entry) => {
           const checked = selectedIds.includes(entry.id);
@@ -83,6 +91,11 @@ export default function VoucherDriverEarningSelector({ entries, selectedIds, onC
                 <span className="block font-semibold">{t(`drivers.account.earningTypes.${entry.earningType}`)} · {entry.salaryDate}</span>
                 <span className="block text-gray-700">
                   {t("expenses.driverLink.settled")}: Rs. {entry.paidAmount.toLocaleString("en-PK")} · {t("common.remaining")}: Rs. {entry.remainingAmount.toLocaleString("en-PK")}
+                </span>
+                <span className="block text-gray-700">
+                  {t("expenses.driverLink.paymentStatus")}: {entry.paymentStatus === "paid" || entry.paymentStatus === "partial" || entry.paymentStatus === "unpaid"
+                    ? t(`common.paymentStatus.${entry.paymentStatus}`)
+                    : entry.paymentStatus || "—"}
                 </span>
                 <span className={`mt-1 inline-flex rounded-full border px-2 py-0.5 text-xs font-black ${entry.attachedVoucherId ? "border-blue-300 bg-blue-100 text-blue-900" : "border-gray-300"}`}>
                   {t(entry.attachedVoucherId ? "expenses.driverLink.attached" : "expenses.driverLink.notAttached")}

@@ -33,3 +33,21 @@ export type ManualDieselCorrectionHistoryView = {
   originalSnapshot: Record<string, unknown>;
   replacementSnapshot: Record<string, unknown> | null;
 };
+
+export type PetrolPumpDieselTargetPaymentView = {
+  paymentId: number;
+  addaId: string;
+  petrolPumpId: string;
+  vehicleId: string;
+  vehicleNo: string | null;
+  voucherId: number;
+  voucherNumber: string | null;
+  dieselEntryId: number;
+  dieselReference: string;
+  entryDate: string;
+  amount: number;
+  paymentDate: string;
+  paymentMethod: string;
+  referenceNo: string | null;
+  remarks: string | null;
+};

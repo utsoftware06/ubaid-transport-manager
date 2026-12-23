@@ -11,7 +11,7 @@ import { PRINT_ADDA_NAME_TOKEN, writeAddaBrandedPrintDocument } from "@/lib/prin
 import { useModuleTransportPrint } from "@/components/print/ModuleTransportPrintButton";
 import VoiceTypingField from "@/components/shared/VoiceTypingField";
 import ManualDieselPaymentCorrectionPanel from "./ManualDieselPaymentCorrectionPanel";
-import type { ManualDieselCorrectionHistoryView, ManualDieselLinkedPaymentView } from "./manualDieselPaymentTypes";
+import type { ManualDieselCorrectionHistoryView, ManualDieselLinkedPaymentView, PetrolPumpDieselTargetPaymentView } from "./manualDieselPaymentTypes";
 
 type Props = {
   rows: PetrolPumpPaymentRow[];
@@ -25,6 +25,8 @@ type Props = {
   errorMessage: string;
   pumps: PetrolPumpOption[];
   manualDieselLinks: ManualDieselLinkedPaymentView[];
+  targetedDieselPayments: PetrolPumpDieselTargetPaymentView[];
+  targetProtectionReady: boolean;
   correctionHistory: ManualDieselCorrectionHistoryView[];
   correctionSetupState: "ready" | "not_deployed" | "error" | "needs_adda";
   correctionLoadError?: string;
@@ -65,6 +67,8 @@ export default function PetrolPumpPaymentTable({
   errorMessage,
   pumps,
   manualDieselLinks,
+  targetedDieselPayments,
+  targetProtectionReady,
   correctionHistory,
   correctionSetupState,
   correctionLoadError,
@@ -80,6 +84,7 @@ export default function PetrolPumpPaymentTable({
   const totalPayments = rows.reduce((total, row) => total + row.amount, 0);
 
   const linkedByPayment = new Map(manualDieselLinks.map((link) => [link.paymentId, link]));
+  const targetedByPayment = new Map(targetedDieselPayments.map((payment) => [payment.paymentId, payment]));
 
   function getPump(row: PetrolPumpPaymentRow) {
     return pumps.find((item) => item.id === row.petrolPumpId) ?? null;
@@ -94,21 +99,39 @@ export default function PetrolPumpPaymentTable({
       [t("common.total"), formatAmount(row.amount)], [t("common.remaining"), formatAmount(row.remainingPayable)], [t("common.status"), statusLabel(row.settlementStatus)],
     ];
     const linkedPayment = linkedByPayment.get(row.id);
+    const targetedPayment = targetedByPayment.get(row.id);
     if (linkedPayment) receiptRows.push([
       t("petrolPumpPayments.correction.columns.voucher"),
       `${linkedPayment.voucherNumber} · ${linkedPayment.vehicleNo} · Diesel #${linkedPayment.dieselEntryId}`,
     ]);
+    if (targetedPayment) {
+      receiptRows.push(
+        [t("petrolPumpPayments.vehicleDiesel.voucher"), targetedPayment.voucherNumber ?? "—"],
+        [t("petrolPumpPayments.vehicleDiesel.vehicle"), targetedPayment.vehicleNo ?? "—"],
+        [t("petrolPumpPayments.vehicleDiesel.entry"), `${targetedPayment.dieselReference} · ${targetedPayment.entryDate}`],
+      );
+    }
     const body = `<div class="details">${receiptRows.map(([label,value])=>`<div><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</div>`).join("")}</div>`;
-    modulePrint.open(t("petrolPumpPayments.print.receiptTitle"), body, () => legacyPrintReceipt(row));
+    modulePrint.open(t("petrolPumpPayments.print.receiptTitle"), body, () => legacyPrintReceipt(row, linkedPayment, targetedPayment));
   }
 
-  function legacyPrintReceipt(row: PetrolPumpPaymentRow) {
+  function legacyPrintReceipt(
+    row: PetrolPumpPaymentRow,
+    linkedPayment: ManualDieselLinkedPaymentView | undefined,
+    targetedPayment: PetrolPumpDieselTargetPaymentView | undefined,
+  ) {
     const printWindow = window.open("", "_blank", "width=900,height=700");
 
     if (!printWindow) {
       alert(t("petrolPumpPayments.messages.allowReceiptPopups"));
       return;
     }
+
+    const sourceDetails = linkedPayment
+      ? `<div><strong>${escapeHtml(t("petrolPumpPayments.correction.columns.voucher"))}:</strong> ${escapeHtml(`${linkedPayment.voucherNumber} · ${linkedPayment.vehicleNo} · Diesel #${linkedPayment.dieselEntryId}`)}</div>`
+      : targetedPayment
+        ? `<div><strong>${escapeHtml(t("petrolPumpPayments.vehicleDiesel.voucher"))}:</strong> ${escapeHtml(targetedPayment.voucherNumber ?? "—")}</div><div><strong>${escapeHtml(t("petrolPumpPayments.vehicleDiesel.vehicle"))}:</strong> ${escapeHtml(targetedPayment.vehicleNo ?? "—")}</div><div><strong>${escapeHtml(t("petrolPumpPayments.vehicleDiesel.entry"))}:</strong> ${escapeHtml(`${targetedPayment.dieselReference} · ${targetedPayment.entryDate}`)}</div>`
+        : "";
 
     void writeAddaBrandedPrintDocument(printWindow, `
       <!doctype html>
@@ -193,6 +216,7 @@ export default function PetrolPumpPaymentTable({
               <div><strong>${escapeHtml(t("petrolPumps.fields.ownerName"))}:</strong> ${escapeHtml(row.ownerName)}</div>
               <div><strong>${escapeHtml(t("petrolPumpPayments.fields.paymentMethod"))}:</strong> ${escapeHtml(methodLabel(row.paymentMethod))}</div>
               <div><strong>${escapeHtml(t("petrolPumpPayments.fields.remarks"))}:</strong> ${escapeHtml(row.remarks)}</div>
+              ${sourceDetails}
             </div>
 
             <div class="amount" dir="ltr">${escapeHtml(formatAmount(row.amount))}</div>
@@ -558,6 +582,12 @@ export default function PetrolPumpPaymentTable({
                           <div>{linkedByPayment.get(row.id)?.voucherNumber} · {linkedByPayment.get(row.id)?.vehicleNo}</div>
                           <div className="text-xs text-slate-600">{t("petrolPumpPayments.correction.columns.diesel")} #{linkedByPayment.get(row.id)?.dieselEntryId}</div>
                         </div>
+                      ) : targetedByPayment.has(row.id) ? (
+                        <div>
+                          <div>{targetedByPayment.get(row.id)?.voucherNumber ?? "—"} · {targetedByPayment.get(row.id)?.vehicleNo ?? "—"}</div>
+                          <div className="text-xs text-slate-600">{targetedByPayment.get(row.id)?.dieselReference} · {targetedByPayment.get(row.id)?.entryDate}</div>
+                          <div className="mt-1 text-xs font-bold text-emerald-800">{t("petrolPumpPayments.vehicleDiesel.protected")}</div>
+                        </div>
                       ) : "—"}
                     </td>
                     <td className="max-w-[260px] p-3 font-semibold">
@@ -565,7 +595,7 @@ export default function PetrolPumpPaymentTable({
                     </td>
                     <td className="min-w-[240px] p-3">
                       <div className="flex flex-wrap gap-2">
-                        {!linkedByPayment.has(row.id) && <button
+                        {targetProtectionReady && !linkedByPayment.has(row.id) && !targetedByPayment.has(row.id) && <button
                           type="button"
                           onClick={() => onEdit(row)}
                           aria-label={`${t("common.edit")} ${row.pumpName}`}
@@ -574,7 +604,7 @@ export default function PetrolPumpPaymentTable({
                           {t("common.edit")}
                         </button>}
 
-                        {!linkedByPayment.has(row.id) && <button
+                        {targetProtectionReady && !linkedByPayment.has(row.id) && !targetedByPayment.has(row.id) && <button
                           type="button"
                           onClick={() => onDelete(row)}
                           aria-label={`${t("common.delete")} ${row.pumpName}`}

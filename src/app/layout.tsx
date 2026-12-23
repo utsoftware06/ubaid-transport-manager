@@ -3,6 +3,10 @@ import "./globals.css";
 export const metadata = {
   title: "UT Software",
   description: "Transport Management System by UT Software",
+  icons: {
+    icon: "/icon.png",
+    apple: "/apple-touch-icon.png",
+  },
 };
 
 export default function RootLayout({

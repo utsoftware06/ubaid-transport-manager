@@ -21,8 +21,10 @@ import {
 import { USER_ROLES } from "@/config/navigation";
 import { useLanguage } from "@/contexts/LanguageContext";
 import VoiceTypingField from "@/components/shared/VoiceTypingField";
+import VehicleAssignedDriverSelector from "@/components/drivers/VehicleAssignedDriverSelector";
 import type { BiltyCopyType, BiltyPrintFinancialSummary } from "@/lib/print/biltyPresentation";
 import { supabase } from "@/lib/supabase/client";
+import { initialVehicleDriverIds } from "@/lib/drivers/vehicleDriverSelection";
 import {
   applyParchiWithholdingToFinancialSummary,
   buildVehicleSettlementDisplay,
@@ -60,6 +62,12 @@ type ProfileRow = { role: string | null; adda_id: string | null; is_active: bool
 type AddaRow = { id: string; name: string };
 type PartyRow = { id: string; adda_id: string; name: string };
 type BrokerRow = { id: string; broker_name: string };
+type BiltyDriverOption = { id: string; adda_id: string; name: string };
+type LinkedLoadingDriverRow = {
+  id: number;
+  driver_id: string | null;
+  loading_driver_selections?: Array<{ driver_id: string; position: number }> | null;
+};
 
 type BiltyFinancialSummary = {
   bilty_id: string;
@@ -191,6 +199,7 @@ export default function BiltyManager() {
   const handledMovementGroupId = useRef<string | null>(null);
   const handledBookingId = useRef<string | null>(null);
   const pendingLoadingRequestIdsRef = useRef<Map<string, string>>(new Map());
+  const driverAssignmentRequestRef = useRef(0);
   const unresolvedSavedBiltyRef = useRef(false);
   const [profile, setProfile] = useState<ProfileRow | null>(null);
   const [addas, setAddas] = useState<AddaRow[]>([]);
@@ -199,6 +208,13 @@ export default function BiltyManager() {
   const [otherAddas, setOtherAddas] = useState<OtherAdda[]>([]);
   const [linkedOtherAddaBookingIds, setLinkedOtherAddaBookingIds] = useState<Set<string>>(() => new Set());
   const [vehicles, setVehicles] = useState<VehicleOption[]>([]);
+  const [addaDrivers, setAddaDrivers] = useState<BiltyDriverOption[]>([]);
+  const addaDriversRef = useRef<BiltyDriverOption[]>([]);
+  const [selectedDriverIds, setSelectedDriverIds] = useState<string[]>([]);
+  const [assignedDriverIds, setAssignedDriverIds] = useState<string[]>([]);
+  const [isLoadingDriverAssignments, setIsLoadingDriverAssignments] = useState(false);
+  const [driverAssignmentError, setDriverAssignmentError] = useState("");
+  const [linkedLoadingId, setLinkedLoadingId] = useState<number | null>(null);
   const [movementGroups, setMovementGroups] = useState<BiltyMovementGroup[]>([]);
   const [groupSearch, setGroupSearch] = useState("");
   const [bilties, setBilties] = useState<BiltyRow[]>([]);
@@ -349,22 +365,25 @@ export default function BiltyManager() {
       const partyQuery = supabase.from("parties").select("id, adda_id, name").eq("is_active", true).order("name");
       const vehicleQuery = supabase.from("vehicles").select("id, adda_id, vehicle_no, vehicle_type, owner_name").order("vehicle_no");
       const addaQuery = supabase.from("addas").select("id, name").order("name");
+      const brokerAddaId = superAdmin
+        ? selectedAddaIdRef.current
+        : currentProfile.adda_id ?? "";
+      const otherAddaTenantId = superAdmin ? selectedAddaIdRef.current : currentProfile.adda_id ?? "";
+      const driversQuery = otherAddaTenantId
+        ? supabase.from("drivers").select("id, adda_id, name").eq("adda_id", otherAddaTenantId).order("name")
+        : Promise.resolve({ data: [] as BiltyDriverOption[], error: null });
       if (!superAdmin && currentProfile.adda_id) {
         partyQuery.eq("adda_id", currentProfile.adda_id);
         vehicleQuery.eq("adda_id", currentProfile.adda_id);
         addaQuery.eq("id", currentProfile.adda_id);
       }
 
-      const brokerAddaId = superAdmin
-        ? selectedAddaIdRef.current
-        : currentProfile.adda_id ?? "";
-      const otherAddaTenantId = superAdmin ? selectedAddaIdRef.current : currentProfile.adda_id ?? "";
-
       const [results] = await Promise.all([
         Promise.all([
           addaQuery,
           partyQuery,
           vehicleQuery,
+          driversQuery,
           supabase.from("bilty_movement_groups").select("id, adda_id, outbound_bilty_id, status, outbound:bookings!bilty_movement_groups_outbound_bilty_id_fkey(booking_no, vehicle_id, vehicles(vehicle_no))"),
           biltyQuery,
         ]),
@@ -378,13 +397,19 @@ export default function BiltyManager() {
       setAddas((results[0].data ?? []) as AddaRow[]);
       setParties((results[1].data ?? []) as PartyRow[]);
       setVehicles((results[2].data ?? []) as VehicleOption[]);
-      const groupRows = (results[3].data ?? []).map((row) => {
+      const scopedDrivers = (results[3].data ?? []) as BiltyDriverOption[];
+      if (scopedDrivers.some((driver) => driver.adda_id !== otherAddaTenantId)) {
+        throw new Error("Driver response Adda scope mismatch.");
+      }
+      addaDriversRef.current = scopedDrivers;
+      setAddaDrivers(scopedDrivers);
+      const groupRows = (results[4].data ?? []).map((row) => {
         const outbound = relation((row as { outbound?: { booking_no: string; vehicle_id: string | null; vehicles?: { vehicle_no: string | null } | { vehicle_no: string | null }[] | null } | { booking_no: string; vehicle_id: string | null; vehicles?: { vehicle_no: string | null } | { vehicle_no: string | null }[] | null }[] }).outbound);
         const outboundVehicle = relation(outbound?.vehicles);
         return { id: row.id, adda_id: row.adda_id, outbound_bilty_id: row.outbound_bilty_id, status: row.status, outbound_bilty_no: outbound?.booking_no ?? "-", outbound_vehicle_id: outbound?.vehicle_id ?? "", outbound_vehicle_no: outboundVehicle?.vehicle_no ?? "-" } as BiltyMovementGroup;
       });
       const groupMap = new Map(groupRows.map((group) => [group.id, group]));
-      const loadedBilties = ((results[4].data ?? []) as BiltyRow[]).map((bilty) => ({
+      const loadedBilties = ((results[5].data ?? []) as BiltyRow[]).map((bilty) => ({
         ...bilty,
         movement_group: groupMap.get(bilty.bilty_group_id) ?? null,
       }));
@@ -525,6 +550,64 @@ export default function BiltyManager() {
     () => availableVehicles.find((vehicle) => vehicle.id === effectiveVehicleId) ?? null,
     [availableVehicles, effectiveVehicleId]
   );
+  function prepareDriverAssignmentRefresh(hasVehicle: boolean) {
+    driverAssignmentRequestRef.current += 1;
+    setDriverAssignmentError("");
+    setAssignedDriverIds([]);
+    setIsLoadingDriverAssignments(hasVehicle);
+    if (!editingId) setSelectedDriverIds([]);
+  }
+
+  useEffect(() => {
+    const requestId = ++driverAssignmentRequestRef.current;
+
+    if (!effectiveVehicleId || !form.addaId || effectiveBiltyType !== "self_vehicle"
+      || !availableVehicles.some((vehicle) => vehicle.id === effectiveVehicleId && vehicle.adda_id === form.addaId)) {
+      return;
+    }
+
+    if (editingId && linkedLoadingId === null) {
+      return;
+    }
+
+    void (async () => {
+      const { data, error } = await supabase
+        .from("driver_vehicle_assignments")
+        .select("driver_id")
+        .eq("adda_id", form.addaId)
+        .eq("vehicle_id", effectiveVehicleId)
+        .is("end_date", null)
+        .order("start_date", { ascending: true })
+        .order("driver_id", { ascending: true });
+      if (requestId !== driverAssignmentRequestRef.current) return;
+      if (error) throw error;
+
+      const scopedDriverIds = new Set(addaDrivers
+        .filter((driver) => driver.adda_id === form.addaId)
+        .map((driver) => driver.id));
+      const returnedDriverIds = Array.from(new Set((data ?? []).map((row) => String(row.driver_id))));
+      if (returnedDriverIds.some((driverId) => !scopedDriverIds.has(driverId))) {
+        throw new Error("Vehicle assignment response contains a Driver outside the active Adda.");
+      }
+      setAssignedDriverIds(returnedDriverIds);
+      if (!editingId) {
+        setSelectedDriverIds(initialVehicleDriverIds({
+          isEditing: false,
+          assignedDriverIds: returnedDriverIds,
+        }));
+      }
+    })().catch((error: unknown) => {
+      if (requestId !== driverAssignmentRequestRef.current) return;
+      console.error("Unable to load current Bilty vehicle drivers:", error);
+      setDriverAssignmentError(t("drivers.assignment.assignmentLoadFailed"));
+    }).finally(() => {
+      if (requestId === driverAssignmentRequestRef.current) setIsLoadingDriverAssignments(false);
+    });
+
+    return () => {
+      if (driverAssignmentRequestRef.current === requestId) driverAssignmentRequestRef.current += 1;
+    };
+  }, [addaDrivers, availableVehicles, editingId, effectiveBiltyType, effectiveVehicleId, form.addaId, linkedLoadingId, t]);
   const groups = useMemo(() => getOpenMovementGroups(movementGroups, form.addaId, bilties).filter((group) =>
     movementGroupReference(group, t("bilty.movement.group")).toLocaleLowerCase().includes(groupSearch.trim().toLocaleLowerCase())
   ).concat(editingId && form.groupId
@@ -583,6 +666,12 @@ export default function BiltyManager() {
     setIsFinancialSummaryLoading(false);
     unresolvedSavedBiltyRef.current = false;
     setEditingId(null);
+    setLinkedLoadingId(null);
+    setSelectedDriverIds([]);
+    setAssignedDriverIds([]);
+    setDriverAssignmentError("");
+    setIsLoadingDriverAssignments(false);
+    driverAssignmentRequestRef.current += 1;
     const resetAddaId = profile?.adda_id ?? "";
     selectedAddaIdRef.current = resetAddaId;
     setForm(createEmptyBiltyForm(resetAddaId, `item-${nextItemId.current++}`));
@@ -627,9 +716,38 @@ export default function BiltyManager() {
         setErrorMessage(t("bilty.messages.loadFailed"));
       });
     }
+    const { data: linkedLoadingRows, error: linkedLoadingError } = await supabase
+      .from("loadings")
+      .select("id, driver_id, loading_driver_selections(driver_id, position)")
+      .eq("booking_id", bilty.id)
+      .order("id", { ascending: true });
+    if (linkedLoadingError || (linkedLoadingRows ?? []).length > 1) {
+      console.error("Unable to resolve one Bilty Loading for driver editing:", linkedLoadingError);
+      setErrorMessage(t("bilty.messages.loadingDriverContextUnavailable"));
+      return;
+    }
+    const linkedLoading = (linkedLoadingRows?.[0] ?? null) as LinkedLoadingDriverRow | null;
+    const savedDriverIds = [...(linkedLoading?.loading_driver_selections ?? [])]
+      .sort((left, right) => left.position - right.position)
+      .map((selection) => String(selection.driver_id));
+    const restoredDriverIds = initialVehicleDriverIds({
+      isEditing: true,
+      savedDriverIds,
+      legacyDriverId: linkedLoading?.driver_id ?? null,
+      assignedDriverIds: [],
+    });
+    if (restoredDriverIds.some((driverId) => !addaDriversRef.current.some((driver) => driver.id === driverId && driver.adda_id === bilty.adda_id))) {
+      setErrorMessage(t("bilty.messages.loadingDriverContextUnavailable"));
+      return;
+    }
     const itemRows = [...(bilty.bilty_items ?? [])].sort((a, b) => a.line_no - b.line_no);
     const financialBilty = bilty as BiltyRow & BiltyFinancialColumns;
     setEditingId(bilty.id);
+    setLinkedLoadingId(linkedLoading?.id ?? null);
+    setSelectedDriverIds(restoredDriverIds);
+    setAssignedDriverIds([]);
+    setDriverAssignmentError("");
+    setIsLoadingDriverAssignments(Boolean(linkedLoading && bilty.bilty_type === "self_vehicle" && bilty.vehicle_id));
     setVehicleFreight(String(financialBilty.vehicle_freight ?? 0));
     setLoloCharges(String(financialBilty.lolo_charges ?? 0));
     void loadFinancialSummary(bilty.id, bilty.adda_id);
@@ -802,6 +920,21 @@ export default function BiltyManager() {
       setErrorMessage(t("bilty.validation.vehicleRequired"));
       return;
     }
+    const selectionCanBeSaved = effectiveBiltyType === "self_vehicle"
+      && Boolean(effectiveVehicleId)
+      && (!editingId || linkedLoadingId !== null);
+    if (selectionCanBeSaved && isLoadingDriverAssignments) return;
+    if (selectionCanBeSaved && selectedDriverIds.length === 0) {
+      setErrorMessage(t("drivers.assignment.selectAtLeastOneDriver"));
+      return;
+    }
+    const activeAddaDriverIds = new Set(addaDrivers
+      .filter((driver) => driver.adda_id === form.addaId)
+      .map((driver) => driver.id));
+    if (selectionCanBeSaved && selectedDriverIds.some((driverId) => !activeAddaDriverIds.has(driverId))) {
+      setErrorMessage(t("drivers.assignment.assignmentLoadFailed"));
+      return;
+    }
     if (effectiveBiltyType === "other_vehicle" && !form.externalVehicleNo.trim()) {
       setErrorMessage(t("bilty.validation.externalVehicleRequired"));
       return;
@@ -906,6 +1039,7 @@ export default function BiltyManager() {
       const pendingRequestId = pendingLoadingRequestIdsRef.current.get(bookingId)
         ?? readBiltyLoadingRetryId(form.addaId, bookingId);
       const shouldEnsureLoading = !wasEditing || Boolean(pendingRequestId);
+      let targetLoadingId = shouldEnsureLoading ? null : linkedLoadingId;
       if (shouldEnsureLoading) {
         const requestId = pendingRequestId ?? crypto.randomUUID();
         pendingLoadingRequestIdsRef.current.set(bookingId, requestId);
@@ -938,6 +1072,27 @@ export default function BiltyManager() {
           return;
         }
 
+        targetLoadingId = Number(loadingResult.loading_id);
+        if (!Number.isSafeInteger(targetLoadingId) || targetLoadingId <= 0) {
+          setErrorMessage(t("bilty.messages.loadingPending"));
+          return;
+        }
+        setLinkedLoadingId(targetLoadingId);
+
+        if (effectiveBiltyType === "self_vehicle" && effectiveVehicleId) {
+          const { error: driverSelectionError } = await supabase.rpc("sync_loading_driver_selections", {
+            p_loading_id: targetLoadingId,
+            p_adda_id: form.addaId,
+            p_driver_ids: selectedDriverIds,
+          } as never);
+          if (driverSelectionError) {
+            console.error("Bilty and Loading were saved, but their driver selections could not be linked:", driverSelectionError);
+            setEditingId(bookingId);
+            setErrorMessage(t("bilty.messages.driverSelectionSaveFailed"));
+            return;
+          }
+        }
+
         const loadingMessage = loadingResult.loading_created
           ? t("bilty.messages.loadingCreated")
           : t("bilty.messages.loadingReused");
@@ -953,15 +1108,34 @@ export default function BiltyManager() {
                 ? t("bilty.messages.loadingMarginReversed")
                 : t("bilty.messages.existingLoadingNoRecognition");
 
-        pendingLoadingRequestIdsRef.current.delete(bookingId);
-        writeBiltyLoadingRetryId(form.addaId, bookingId, null);
+        if (effectiveBiltyType !== "self_vehicle" || !effectiveVehicleId) {
+          pendingLoadingRequestIdsRef.current.delete(bookingId);
+          writeBiltyLoadingRetryId(form.addaId, bookingId, null);
+        }
         setSuccessMessage([
           t(wasEditing ? "bilty.messages.updated" : "bilty.messages.saved"),
           loadingMessage,
           marginMessage,
         ].join(" "));
       } else {
+        if (effectiveBiltyType === "self_vehicle" && effectiveVehicleId && targetLoadingId !== null) {
+          const { error: driverSelectionError } = await supabase.rpc("sync_loading_driver_selections", {
+            p_loading_id: targetLoadingId,
+            p_adda_id: form.addaId,
+            p_driver_ids: selectedDriverIds,
+          } as never);
+          if (driverSelectionError) {
+            console.error("Bilty was updated, but its Loading driver selections could not be saved:", driverSelectionError);
+            setErrorMessage(t("bilty.messages.driverSelectionSaveFailed"));
+            return;
+          }
+        }
         setSuccessMessage(t("bilty.messages.updated"));
+      }
+      if (targetLoadingId !== null) setLinkedLoadingId(targetLoadingId);
+      if (targetLoadingId !== null || effectiveBiltyType !== "self_vehicle" || !effectiveVehicleId) {
+        pendingLoadingRequestIdsRef.current.delete(bookingId);
+        writeBiltyLoadingRetryId(form.addaId, bookingId, null);
       }
       const { error: detainError } = await supabase.rpc("save_bilty_detain_charges", {
         p_adda_id: form.addaId,
@@ -1225,7 +1399,7 @@ export default function BiltyManager() {
           <section className={sectionClass}>
             <FormSectionHeading icon={FileText} title={t("bilty.sections.information")} />
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              <label><span className={labelClass}>{t("bilty.form.adda")}</span><select required name="addaId" value={form.addaId} onChange={(event) => { const addaId = event.target.value; selectedAddaIdRef.current = addaId; linkedEvidenceAddaIdRef.current = ""; linkedOtherAddaBookingIdsRef.current = new Set(); otherAddaDueDatesByBookingIdRef.current = {}; setLinkedOtherAddaBookingIds(new Set()); setForm((current) => ({ ...current, addaId, partyId: "", brokerId: "", vehicleId: "", groupId: "", loadingSourceOtherAddaId: "", freightReceivableOtherAddaId: "", otherAddaDueDate: "", advanceBilty: !editingId && current.freightReceivableFrom === "other_adda" ? "0" : current.advanceBilty })); if (addaId) { void loadData(); } else { loadDataRequestRef.current += 1; setIsLoading(false); void loadBrokersForAdda(""); void loadOtherAddasForAdda(""); } }} disabled={!isSuperAdmin || Boolean(editingId)} className={inputClass}><option value="">{t("bilty.form.selectAdda")}</option>{addas.map((adda) => <option key={adda.id} value={adda.id}>{adda.name}</option>)}</select></label>
+              <label><span className={labelClass}>{t("bilty.form.adda")}</span><select required name="addaId" value={form.addaId} onChange={(event) => { const addaId = event.target.value; prepareDriverAssignmentRefresh(false); selectedAddaIdRef.current = addaId; linkedEvidenceAddaIdRef.current = ""; linkedOtherAddaBookingIdsRef.current = new Set(); otherAddaDueDatesByBookingIdRef.current = {}; setLinkedOtherAddaBookingIds(new Set()); setForm((current) => ({ ...current, addaId, partyId: "", brokerId: "", vehicleId: "", groupId: "", loadingSourceOtherAddaId: "", freightReceivableOtherAddaId: "", otherAddaDueDate: "", advanceBilty: !editingId && current.freightReceivableFrom === "other_adda" ? "0" : current.advanceBilty })); if (addaId) { void loadData(); } else { loadDataRequestRef.current += 1; setIsLoading(false); void loadBrokersForAdda(""); void loadOtherAddasForAdda(""); } }} disabled={!isSuperAdmin || Boolean(editingId)} className={inputClass}><option value="">{t("bilty.form.selectAdda")}</option>{addas.map((adda) => <option key={adda.id} value={adda.id}>{adda.name}</option>)}</select></label>
 
               <VoiceTypingField fieldLabel={t("bilty.form.biltyNo")} mode="identifier"><label><span className={labelClass}>{t("bilty.form.biltyNo")}</span><input required name="biltyNo" dir="ltr" value={form.biltyNo} onChange={(event) => updateForm("biltyNo", event.target.value)} className={inputClass} /></label></VoiceTypingField>
 
@@ -1241,7 +1415,7 @@ export default function BiltyManager() {
 
               <VoiceTypingField fieldLabel={t("bilty.form.arrivalDate")} mode="date"><label><span className={labelClass}>{t("bilty.form.arrivalDate")}</span><input name="arrivalDate" type="date" dir="ltr" min={form.departureDate || undefined} value={form.arrivalDate} onChange={(event) => updateForm("arrivalDate", event.target.value)} className={inputClass} /></label></VoiceTypingField>
 
-              <label><span className={labelClass}>{t("bilty.form.tripType")}</span><select name="tripType" disabled={Boolean(editingId)} value={form.tripType} onChange={(event) => setForm((current) => ({ ...current, tripType: event.target.value as BiltyFormState["tripType"], groupId: "", vehicleId: "" }))} className={`${inputClass} disabled:cursor-not-allowed disabled:bg-slate-100`}><option value="outbound">{t("bilty.tripTypes.outbound")}</option><option value="return">{t("bilty.tripTypes.return")}</option><option value="local">{t("bilty.tripTypes.local")}</option></select></label>
+              <label><span className={labelClass}>{t("bilty.form.tripType")}</span><select name="tripType" disabled={Boolean(editingId)} value={form.tripType} onChange={(event) => { prepareDriverAssignmentRefresh(false); setForm((current) => ({ ...current, tripType: event.target.value as BiltyFormState["tripType"], groupId: "", vehicleId: "" })); }} className={`${inputClass} disabled:cursor-not-allowed disabled:bg-slate-100`}><option value="outbound">{t("bilty.tripTypes.outbound")}</option><option value="return">{t("bilty.tripTypes.return")}</option><option value="local">{t("bilty.tripTypes.local")}</option></select></label>
               {form.tripType === "outbound" ? (
                 <div className="rounded-2xl border border-blue-100 bg-gradient-to-br from-blue-50 to-white p-4 xl:col-span-2">
                   <span className={labelClass}>{t("bilty.form.group")}</span>
@@ -1253,11 +1427,27 @@ export default function BiltyManager() {
                 <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 xl:col-span-2">
                   <label htmlFor="bilty-group-search" className={labelClass}>{t("bilty.movement.selectOutbound")}</label>
                   <VoiceTypingField fieldLabel={t("bilty.movement.searchPlaceholder")} mode="text"><input id="bilty-group-search" type="search" value={groupSearch} onChange={(event) => setGroupSearch(event.target.value)} placeholder={t("bilty.movement.searchPlaceholder")} className={inputClass} /></VoiceTypingField>
-                  <select required name="groupId" value={form.groupId} onChange={(event) => { const group = movementGroups.find((item) => item.id === event.target.value && item.adda_id === form.addaId); setForm((current) => ({ ...current, groupId: event.target.value, biltyType: "self_vehicle", vehicleId: group?.outbound_vehicle_id ?? "", externalVehicleNo: "", externalVehicleType: "", externalOwnerName: "" })); }} className={`${inputClass} mt-2`}><option value="">{t("bilty.movement.selectOutbound")}</option>{groups.map((group) => <option key={group.id} value={group.id}>{movementGroupReference(group, t("bilty.movement.group"))} — {group.outbound_vehicle_no}</option>)}</select>
+                  <select required name="groupId" value={form.groupId} onChange={(event) => { const group = movementGroups.find((item) => item.id === event.target.value && item.adda_id === form.addaId); prepareDriverAssignmentRefresh(Boolean(group?.outbound_vehicle_id)); setForm((current) => ({ ...current, groupId: event.target.value, biltyType: "self_vehicle", vehicleId: group?.outbound_vehicle_id ?? "", externalVehicleNo: "", externalVehicleType: "", externalOwnerName: "" })); }} className={`${inputClass} mt-2`}><option value="">{t("bilty.movement.selectOutbound")}</option>{groups.map((group) => <option key={group.id} value={group.id}>{movementGroupReference(group, t("bilty.movement.group"))} — {group.outbound_vehicle_no}</option>)}</select>
                 </div>
 
               )}
             </div>
+            {effectiveBiltyType === "self_vehicle" && effectiveVehicleId && (
+              <div className="mt-4">
+                <VehicleAssignedDriverSelector
+                  drivers={addaDrivers.filter((driver) => driver.adda_id === form.addaId)}
+                  selectedIds={selectedDriverIds}
+                  assignedIds={assignedDriverIds}
+                  onChange={setSelectedDriverIds}
+                  disabled={isSaving || isLoadingDriverAssignments || Boolean(editingId && linkedLoadingId === null)}
+                  loading={isLoadingDriverAssignments}
+                  error={driverAssignmentError || (editingId && linkedLoadingId === null
+                    ? t("bilty.messages.loadingDriverSelectionUnavailable")
+                    : "")}
+                  required={!(editingId && linkedLoadingId === null)}
+                />
+              </div>
+            )}
           </section>
 
           <section className={sectionClass}>
@@ -1301,10 +1491,10 @@ export default function BiltyManager() {
           <section className={sectionClass}>
             <FormSectionHeading icon={Truck} title={t("bilty.sections.vehicle")} />
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-              <label><span className={labelClass}>{t("bilty.form.biltyType")}</span><select name="biltyType" value={groupVehicleLocked ? "self_vehicle" : form.biltyType} disabled={groupVehicleLocked} onChange={(event) => setForm((current) => ({ ...current, biltyType: event.target.value as BiltyFormState["biltyType"], vehicleId: "", externalVehicleNo: "", externalVehicleType: "", externalOwnerName: "" }))} className={`${inputClass} disabled:cursor-not-allowed disabled:bg-slate-100`}><option value="self_vehicle">{t("bilty.biltyTypes.self")}</option><option value="other_vehicle">{t("bilty.biltyTypes.other")}</option></select></label>
+              <label><span className={labelClass}>{t("bilty.form.biltyType")}</span><select name="biltyType" value={groupVehicleLocked ? "self_vehicle" : form.biltyType} disabled={groupVehicleLocked} onChange={(event) => { prepareDriverAssignmentRefresh(false); setForm((current) => ({ ...current, biltyType: event.target.value as BiltyFormState["biltyType"], vehicleId: "", externalVehicleNo: "", externalVehicleType: "", externalOwnerName: "" })); }} className={`${inputClass} disabled:cursor-not-allowed disabled:bg-slate-100`}><option value="self_vehicle">{t("bilty.biltyTypes.self")}</option><option value="other_vehicle">{t("bilty.biltyTypes.other")}</option></select></label>
               {effectiveBiltyType === "self_vehicle" ? (
                 <>
-                  <label><span className={labelClass}>{t("bilty.form.vehicle")}</span><select required name="vehicleId" value={effectiveVehicleId} disabled={groupVehicleLocked} onChange={(event) => updateForm("vehicleId", event.target.value)} className={`${inputClass} disabled:cursor-not-allowed disabled:bg-slate-100`}><option value="">{t("bilty.form.selectVehicle")}</option>{availableVehicles.map((vehicle) => <option key={vehicle.id} value={vehicle.id}>{vehicle.vehicle_no} — {vehicle.owner_name ?? "-"}</option>)}</select>{groupVehicleLocked && <span className="mt-1 block text-xs font-bold text-blue-800">{t("bilty.movement.vehicleFromGroup")}</span>}</label>
+                  <label><span className={labelClass}>{t("bilty.form.vehicle")}</span><select required name="vehicleId" value={effectiveVehicleId} disabled={groupVehicleLocked} onChange={(event) => { const vehicleId = event.target.value; prepareDriverAssignmentRefresh(Boolean(vehicleId)); updateForm("vehicleId", vehicleId); }} className={`${inputClass} disabled:cursor-not-allowed disabled:bg-slate-100`}><option value="">{t("bilty.form.selectVehicle")}</option>{availableVehicles.map((vehicle) => <option key={vehicle.id} value={vehicle.id}>{vehicle.vehicle_no} — {vehicle.owner_name ?? "-"}</option>)}</select>{groupVehicleLocked && <span className="mt-1 block text-xs font-bold text-blue-800">{t("bilty.movement.vehicleFromGroup")}</span>}</label>
                   <label><span className={labelClass}>{t("bilty.form.ownerName")}</span><input readOnly value={selectedVehicle?.owner_name ?? ""} placeholder={t("bilty.form.ownerAutoFilled")} className={`${inputClass} bg-slate-100`} /></label>
                 </>
               ) : (

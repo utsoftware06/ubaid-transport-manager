@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 
 import { useLanguage } from "@/contexts/LanguageContext";
 import VoiceTypingField from "@/components/shared/VoiceTypingField";
+import { getLoadingDriverNames } from "@/lib/loading/loadingDriverNames";
 
 type LoadingRecord = {
   id: number;
@@ -14,6 +15,11 @@ type LoadingRecord = {
   drivers?: {
     name: string | null;
   } | null;
+  loading_driver_selections?: Array<{
+    driver_id: string;
+    position: number;
+    drivers?: { name: string | null } | Array<{ name: string | null }> | null;
+  }>;
   bookings?: {
     booking_no?: string | null;
     trip_type?: string | null;
@@ -341,7 +347,10 @@ export default function ExpenseForm({
                     {t("expenses.form.driverName")}
                   </dt>
                   <dd className="mt-1 font-bold text-gray-900">
-                    {loading.drivers?.name ?? "-"}
+                    {getLoadingDriverNames({
+                      selections: loading.loading_driver_selections,
+                      legacyDriverName: loading.drivers?.name,
+                    }).join(", ") || t("expenses.form.noDriverAssigned")}
                   </dd>
                 </div>
                 <div>

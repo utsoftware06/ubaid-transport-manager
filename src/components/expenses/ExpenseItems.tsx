@@ -157,6 +157,9 @@ type Props = {
   onSave: () => void;
 
   isSaving: boolean;
+  lockedDieselExpenseItemIds?: number[];
+  isSaveBlocked?: boolean;
+  saveBlockedMessage?: string;
 };
 
 const paymentMethods = [
@@ -259,6 +262,9 @@ export default function ExpenseItems({
 
   onSave,
   isSaving,
+  lockedDieselExpenseItemIds = [],
+  isSaveBlocked = false,
+  saveBlockedMessage,
 }: Props) {
   const { t, dir } = useLanguage();
 
@@ -313,6 +319,8 @@ export default function ExpenseItems({
 
       <div className="space-y-5">
         {expenseItems.map((item) => {
+          const persistedLoadingDieselLocked = item.dbId !== undefined
+            && lockedDieselExpenseItemIds.includes(item.dbId);
           const totalAmount =
             toNumber(item.liters) *
             toNumber(item.rate);
@@ -354,6 +362,7 @@ export default function ExpenseItems({
                       "expenses.items.expenseClass"
                     )}
                     value={item.expenseClass}
+                    disabled={persistedLoadingDieselLocked}
                     onChange={(event) =>
                       onExpenseItemChange(
                         item.rowId,
@@ -389,6 +398,7 @@ export default function ExpenseItems({
                       "expenses.items.expenseType"
                     )}
                     value={item.expenseType}
+                    disabled={persistedLoadingDieselLocked}
                     onChange={(event) =>
                       onExpenseItemChange(
                         item.rowId,
@@ -448,7 +458,7 @@ export default function ExpenseItems({
                       item.expenseType ===
                         "Tyre" ||
                       item.expenseType ===
-                        "Driver Salary"
+                        "Driver Salary" || persistedLoadingDieselLocked
                     }
                     onChange={(event) =>
                       onExpenseItemChange(
@@ -477,6 +487,7 @@ export default function ExpenseItems({
                       "expenses.items.paymentMethod"
                     )}
                     value={item.paymentMethod}
+                    disabled={persistedLoadingDieselLocked}
                     onChange={(event) =>
                       onExpenseItemChange(
                         item.rowId,
@@ -520,6 +531,7 @@ export default function ExpenseItems({
                         "common.remarks"
                       )}
                       value={item.remarks}
+                      disabled={persistedLoadingDieselLocked}
                       onChange={(event) =>
                         onExpenseItemChange(
                           item.rowId,
@@ -540,12 +552,13 @@ export default function ExpenseItems({
                 <div className="flex items-end">
                   <button
                     type="button"
+                    disabled={persistedLoadingDieselLocked}
                     onClick={() =>
                       onDeleteExpenseItem(
                         item.rowId
                       )
                     }
-                    className="w-full rounded-lg bg-red-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-red-700"
+                    className="w-full rounded-lg bg-red-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {t(
                       "expenses.items.deleteRow"
@@ -566,6 +579,11 @@ export default function ExpenseItems({
                       "expenses.diesel.title"
                     )}
                   </h3>
+                  {persistedLoadingDieselLocked && (
+                    <p className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-semibold text-amber-950" role="note">
+                      {t("expenses.diesel.savedLoadingEntryLocked")}
+                    </p>
+                  )}
 
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
                     {/* PETROL PUMP */}
@@ -584,6 +602,7 @@ export default function ExpenseItems({
                         value={
                           item.petrolPumpId
                         }
+                        disabled={persistedLoadingDieselLocked}
                         onChange={(event) =>
                           onExpenseItemChange(
                             item.rowId,
@@ -639,6 +658,7 @@ export default function ExpenseItems({
                         dir="ltr"
                         min="0"
                         value={item.liters}
+                        disabled={persistedLoadingDieselLocked}
                         onChange={(event) =>
                           onExpenseItemChange(
                             item.rowId,
@@ -673,6 +693,7 @@ export default function ExpenseItems({
                         dir="ltr"
                         min="0"
                         value={item.rate}
+                        disabled={persistedLoadingDieselLocked}
                         onChange={(event) =>
                           onExpenseItemChange(
                             item.rowId,
@@ -723,6 +744,7 @@ export default function ExpenseItems({
                         value={
                           item.paidAmount
                         }
+                        disabled={persistedLoadingDieselLocked}
                         onChange={(event) =>
                           onExpenseItemChange(
                             item.rowId,
@@ -790,6 +812,7 @@ export default function ExpenseItems({
                         )}
                         dir="ltr"
                         value={item.slipNo}
+                        disabled={persistedLoadingDieselLocked}
                         onChange={(event) =>
                           onExpenseItemChange(
                             item.rowId,
@@ -999,11 +1022,16 @@ export default function ExpenseItems({
           </div>
         </div>
 
+        {isSaveBlocked && saveBlockedMessage && (
+          <p className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-semibold text-amber-950" role="alert">
+            {saveBlockedMessage}
+          </p>
+        )}
         <button
           type="button"
           onClick={onSave}
-          disabled={isSaving}
-          className="rounded-lg bg-blue-600 px-8 py-3 text-sm font-bold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed"
+          disabled={isSaving || isSaveBlocked}
+          className="rounded-lg bg-blue-600 px-8 py-3 text-sm font-bold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {isSaving
             ? t(

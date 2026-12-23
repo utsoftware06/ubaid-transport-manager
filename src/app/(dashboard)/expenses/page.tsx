@@ -17,6 +17,8 @@ import VoucherOilSelector from "@/components/expenses/VoucherOilSelector";
 import ManualWorkshopEditModal from "@/components/expenses/ManualWorkshopEditModal";
 import ManualOilEditModal from "@/components/expenses/ManualOilEditModal";
 import VoucherTyreSelector from "@/components/expenses/VoucherTyreSelector";
+import VoucherDriverEarningSelector from "@/components/expenses/VoucherDriverEarningSelector";
+import ManualVoucherDriverSalaryComposer from "@/components/expenses/ManualVoucherDriverSalaryComposer";
 import type {
   VoucherOilCreatePayload,
   VoucherOilOption,
@@ -55,6 +57,8 @@ import { supabase } from "@/lib/supabase/client";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { escapeHtml } from "@/lib/print/escapeHtml";
 import { PRINT_ADDA_NAME_TOKEN, writeAddaBrandedPrintDocument } from "@/lib/print/legacyPrintBranding";
+import VehicleAssignedDriverSelector from "@/components/drivers/VehicleAssignedDriverSelector";
+import { initialVehicleDriverIds } from "@/lib/drivers/vehicleDriverSelection";
 import ModulePageHeading from "@/components/shared/ModulePageHeading";
 import { getInclusiveManualChakkarDays, getManualVoucherDateState } from "@/lib/expenses/manualVoucherDates";
 import { getParchiVehicleSettlementTotalsForBookings } from "@/lib/parchi/vehicleSettlement";
@@ -127,6 +131,11 @@ type LoadingRecord = {
   driver_id: string | null;
   vehicles?: VehicleRelation | null;
   drivers?: DriverRelation | null;
+  loading_driver_selections?: Array<{
+    driver_id: string;
+    position: number;
+    drivers?: DriverRelation | DriverRelation[] | null;
+  }>;
   bookings?: BookingRelation | BookingRelation[] | null;
 };
 
@@ -190,6 +199,7 @@ type DieselEntryRecord = {
   rate: number | string;
   total_amount: number | string;
   paid_amount: number | string;
+  legacy_paid_amount?: number | string | null;
   remaining_amount: number | string;
   payment_status: string;
   remarks: string | null;
@@ -280,6 +290,7 @@ type VoucherDriverEarningDatabaseRow = {
   earning_type: string; basic_salary: number | string; trip_pay: number | string; bonus_allowance: number | string;
   deduction_fine: number | string; gross_expense: number | string; paid_amount: number | string;
   remaining_amount: number | string; payment_status: string;
+  salary_run_id?: string | null;
   drivers?: { name: string | null } | Array<{ name: string | null }> | null;
   vehicles?: { vehicle_no: string | null } | Array<{ vehicle_no: string | null }> | null;
 };
@@ -348,6 +359,8 @@ type ManualVoucherDetailRecord = {
   vehicle_no?: string;
   vehicle_owner?: string | null;
   driver_name?: string | null;
+  driver_ids?: string[];
+  driver_names?: string[];
 };
 
 type ManualSettlementRecord = {
@@ -617,7 +630,11 @@ export default function ExpensesPage() {
   const [manualVehicles, setManualVehicles] = useState<ManualVehicleOption[]>([]);
   const [manualDrivers, setManualDrivers] = useState<ManualDriverOption[]>([]);
   const [manualVehicleId, setManualVehicleId] = useState("");
-  const [manualDriverId, setManualDriverId] = useState("");
+  const [manualDriverIds, setManualDriverIds] = useState<string[]>([]);
+  const [manualAssignedDriverIds, setManualAssignedDriverIds] = useState<string[]>([]);
+  const [isLoadingManualAssignments, setIsLoadingManualAssignments] = useState(false);
+  const [manualAssignmentError, setManualAssignmentError] = useState("");
+  const manualAssignmentRequestSequence = useRef(0);
   const [manualChakkarDays, setManualChakkarDays] = useState("");
   const [manualDepartureDate, setManualDepartureDate] = useState("");
   const [manualArrivalDate, setManualArrivalDate] = useState("");
@@ -661,6 +678,9 @@ export default function ExpensesPage() {
   const [isCreatingTyreEntry, setIsCreatingTyreEntry] = useState(false);
   const [driverEarnings, setDriverEarnings] = useState<VoucherDriverEarningOption[]>([]);
   const [selectedDriverEarningIds, setSelectedDriverEarningIds] = useState<string[]>([]);
+  const [driverEarningsLoadError, setDriverEarningsLoadError] = useState("");
+  const [isLoadingDriverEarnings, setIsLoadingDriverEarnings] = useState(true);
+  const driverEarningsLoadSequence = useRef(0);
   const [vehiclePaymentsByBilty, setVehiclePaymentsByBilty] = useState<Record<string, number>>({});
   const [vehiclePaymentsLoadFailed, setVehiclePaymentsLoadFailed] = useState(false);
   const [vehiclePaymentsScopeKey, setVehiclePaymentsScopeKey] = useState("");
@@ -688,11 +708,13 @@ export default function ExpensesPage() {
   const [paymentMethodFilter, setPaymentMethodFilter] = useState("");
   const [page, setPage] = useState(1);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const manualDieselSaveRequestIdRef = useRef<string | null>(null);
   const [manualSourceEditTarget, setManualSourceEditTarget] = useState<ManualVoucherSourceEditTarget | null>(null);
   const resumeManualVoucherHandledRef = useRef(false);
   const voucherViewHandledIdRef = useRef<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [loadingDieselRetryRequiresReload, setLoadingDieselRetryRequiresReload] = useState(false);
   const [isPreparingMovementLoading, setIsPreparingMovementLoading] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [finalizingVoucherId, setFinalizingVoucherId] = useState<number | null>(null);
@@ -735,6 +757,7 @@ export default function ExpensesPage() {
     "";
 
   const manualVehicle = manualVehicles.find((vehicle) => vehicle.id === manualVehicleId);
+  const manualDriverId = manualDriverIds[0] ?? "";
   const activeVoucherVehicleId = voucherMode === "manual" ? manualVehicleId || null : selectedVehicleId;
   const activeVoucherAddaId = voucherMode === "manual"
     ? manualVehicle?.adda_id ?? null
@@ -756,9 +779,30 @@ export default function ExpensesPage() {
     (entry.attachedVoucherId === null || entry.attachedVoucherId === editingId)
   ), [activeVoucherAddaId, activeVoucherVehicleId, editingId, tyreEntries]);
   const eligibleDriverEarnings = useMemo(() => driverEarnings.filter((entry) =>
-    entry.vehicleId === selectedVehicleId &&
+    entry.addaId === activeVoucherAddaId &&
+    entry.vehicleId === activeVoucherVehicleId &&
     (entry.attachedVoucherId === null || entry.attachedVoucherId === editingId)
-  ), [driverEarnings, editingId, selectedVehicleId]);
+  ), [activeVoucherAddaId, activeVoucherVehicleId, driverEarnings, editingId]);
+
+  // A saved Loading Diesel row owns its Fuel expense item and payment baseline.
+  // Preserve that pair during Voucher edits instead of deleting the expense
+  // item and leaving the Diesel/payment history orphaned.
+  const preservedLoadingDieselExpenseItemIds = useMemo(() => {
+    if (voucherMode !== "bilty" || editingId === null) return [];
+    const voucher = expenseVouchers.find((entry) => entry.id === editingId);
+    return Array.from(new Set((voucher?.diesel_entries ?? [])
+      .filter((diesel) => diesel.loading_id !== null)
+      .map((diesel) => diesel.expense_item_id)));
+  }, [editingId, expenseVouchers, voucherMode]);
+  const preservedLoadingDieselExpenseItemIdSet = useMemo(
+    () => new Set(preservedLoadingDieselExpenseItemIds),
+    [preservedLoadingDieselExpenseItemIds]
+  );
+
+  const manualDriverSalaryTotal = useMemo(() => eligibleDriverEarnings
+    .filter((entry) => selectedDriverEarningIds.includes(entry.id))
+    .reduce((sum, entry) => sum + entry.grossExpense, 0),
+  [eligibleDriverEarnings, selectedDriverEarningIds]);
 
   const selectedGroupBilties = useMemo(
     () => {
@@ -1094,11 +1138,11 @@ export default function ExpensesPage() {
         (sum, row) => sum + Math.max(0, Math.round(toNumber(row.liters) * toNumber(row.rate) * 100) / 100),
         0
       );
-      return plainExpenses + workshopTotal + oilTotal + tyreTotal + dieselTotal;
+      return plainExpenses + workshopTotal + oilTotal + tyreTotal + dieselTotal + (voucherMode === "manual" ? manualDriverSalaryTotal : 0);
     },
     [eligibleOilEntries, eligibleTyreEntries, eligibleWorkshopEntries, expenseItems, manualSourceCreatedTotals,
-      manualDieselRows, pendingOilCreatePayload, pendingTyreCreatePayload, selectedOilEntryIds, selectedTyreEntryIds,
-      selectedWorkshopEntryIds, workshopCreateData, workshopMode]
+      manualDieselRows, manualDriverSalaryTotal, pendingOilCreatePayload, pendingTyreCreatePayload, selectedOilEntryIds, selectedTyreEntryIds,
+      selectedWorkshopEntryIds, voucherMode, workshopCreateData, workshopMode]
   );
 
   const expenseClassTotals = useMemo(
@@ -1138,6 +1182,11 @@ export default function ExpensesPage() {
         ...voucherLoadings.flatMap((loading) => [
           loading.loading_no,
           loading.vehicles?.vehicle_no ?? "",
+          ...(loading.loading_driver_selections ?? []).map((selection) => {
+            const relation = selection.drivers;
+            const driver = Array.isArray(relation) ? relation[0] : relation;
+            return driver?.name ?? "";
+          }),
           loading.drivers?.name ?? "",
           loading.route,
         ]),
@@ -1172,8 +1221,10 @@ export default function ExpensesPage() {
         voucher.manual_voucher_details?.vehicle_id === vehicleFilter;
       const matchesDriver =
         !driverFilter ||
-        voucherLoadings.some((loading) => loading.driver_id === driverFilter) ||
-        voucher.manual_voucher_details?.driver_id === driverFilter;
+        voucherLoadings.some((loading) => loading.driver_id === driverFilter ||
+          (loading.loading_driver_selections ?? []).some((selection) => selection.driver_id === driverFilter)) ||
+        voucher.manual_voucher_details?.driver_id === driverFilter ||
+        voucher.manual_voucher_details?.driver_ids?.includes(driverFilter) === true;
       const matchesCategory =
         !categoryFilter ||
         (voucher.expense_items ?? []).some(
@@ -1215,16 +1266,20 @@ export default function ExpensesPage() {
       if (manualDetail?.vehicle_id && manualDetail.vehicle_no) {
         vehicles.set(manualDetail.vehicle_id, manualDetail.vehicle_no);
       }
-      if (manualDetail?.driver_id && manualDetail.driver_name) {
-        drivers.set(manualDetail.driver_id, manualDetail.driver_name);
-      }
+      (manualDetail?.driver_ids ?? (manualDetail?.driver_id ? [manualDetail.driver_id] : [])).forEach((driverId, index) => {
+        const label = manualDetail?.driver_names?.[index];
+        if (label) drivers.set(driverId, label);
+      });
       getVoucherLoadings(voucher).forEach((loading) => {
         if (loading.vehicle_id && loading.vehicles?.vehicle_no) {
           vehicles.set(loading.vehicle_id, loading.vehicles.vehicle_no);
         }
-        if (loading.driver_id && loading.drivers?.name) {
-          drivers.set(loading.driver_id, loading.drivers.name);
-        }
+        (loading.loading_driver_selections ?? []).forEach((selection) => {
+          const relation = selection.drivers;
+          const driver = Array.isArray(relation) ? relation[0] : relation;
+          if (driver?.name) drivers.set(selection.driver_id, driver.name);
+        });
+        if (loading.driver_id && loading.drivers?.name) drivers.set(loading.driver_id, loading.drivers.name);
       });
     });
     return {
@@ -1321,6 +1376,7 @@ export default function ExpensesPage() {
       *,
       vehicles(vehicle_no, owner_name),
       drivers(name),
+      loading_driver_selections(driver_id, position, drivers(name)),
       bookings(
         id,
         adda_id,
@@ -1401,6 +1457,40 @@ export default function ExpensesPage() {
 
     setManualVehicles((vehicleResult.data ?? []) as ManualVehicleOption[]);
     setManualDrivers((driverResult.data ?? []) as ManualDriverOption[]);
+  }
+
+  async function handleManualVehicleChange(nextVehicleId: string) {
+    setManualVehicleId(nextVehicleId);
+    setManualDriverIds([]);
+    setManualAssignedDriverIds([]);
+    setManualAssignmentError("");
+    setIsLoadingManualAssignments(false);
+    if (nextVehicleId !== manualVehicleId) setSelectedDriverEarningIds([]);
+    const request = ++manualAssignmentRequestSequence.current;
+    const addaId = manualVehicles.find((vehicle) => vehicle.id === nextVehicleId)?.adda_id;
+    if (!nextVehicleId || !addaId) return;
+    setIsLoadingManualAssignments(true);
+    try {
+      const { data, error } = await supabase
+        .from("driver_vehicle_assignments")
+        .select("driver_id")
+        .eq("adda_id", addaId)
+        .eq("vehicle_id", nextVehicleId)
+        .is("end_date", null)
+        .order("start_date", { ascending: true })
+        .order("driver_id", { ascending: true });
+      if (request !== manualAssignmentRequestSequence.current) return;
+      if (error) throw error;
+      const assigned = Array.from(new Set((data ?? []).map((row) => String(row.driver_id))));
+      setManualAssignedDriverIds(assigned);
+      setManualDriverIds(initialVehicleDriverIds({ isEditing: false, assignedDriverIds: assigned }));
+    } catch (error) {
+      if (request !== manualAssignmentRequestSequence.current) return;
+      console.error("Unable to load current Manual Voucher vehicle drivers:", error);
+      setManualAssignmentError(t("drivers.assignment.assignmentLoadFailed"));
+    } finally {
+      if (request === manualAssignmentRequestSequence.current) setIsLoadingManualAssignments(false);
+    }
   }
 
   async function prepareMovementGroupLoadings(groupId: string) {
@@ -1787,64 +1877,76 @@ export default function ExpensesPage() {
     if(error){console.error("Unable to load Tyre Entries for Voucher:",error);setTyreEntries([]);return}const rows=(data??[])as unknown as VoucherTyreDatabaseRow[];const ids=rows.map(e=>e.id);const linksResult=ids.length?await supabase.from("voucher_tyre_entries").select("tyre_vehicle_entry_id,voucher_id,link_origin").in("tyre_vehicle_entry_id",ids):{data:[] as VoucherTyreLinkRow[],error:null};if(linksResult.error){console.error("Unable to resolve Tyre Voucher links:",linksResult.error);setTyreEntries([]);return}const links=new Map(((linksResult.data??[])as VoucherTyreLinkRow[]).map(x=>[x.tyre_vehicle_entry_id,x]));const voucherIds=Array.from(new Set(((linksResult.data??[])as VoucherTyreLinkRow[]).map(x=>x.voucher_id)));const vouchersResult=voucherIds.length?await supabase.from("expenses").select("id,expense_no,expense_date").in("id",voucherIds):{data:[] as VoucherWorkshopMetadataRow[],error:null};if(vouchersResult.error){console.error("Unable to resolve Tyre-linked Voucher metadata:",vouchersResult.error);setTyreEntries([]);return}const vouchers=new Map(((vouchersResult.data??[])as VoucherWorkshopMetadataRow[]).map(x=>[x.id,x]));setTyreEntries(rows.map(entry=>{const link=links.get(entry.id),voucher=link?vouchers.get(link.voucher_id):undefined;const itemRows=entry.tyre_vehicle_entry_items??[];return{id:entry.id,addaId:entry.adda_id,entryDate:entry.entry_date,vehicleId:entry.vehicle_id,vehicleNo:relationOne(entry.vehicles)?.vehicle_no??"-",shopName:relationOne(entry.tyre_shops)?.shop_name??"",billNo:entry.bill_no??"",workType:entry.work_type,serials:itemRows.flatMap(i=>{const a=relationOne(i.tyre_assets);return a?.serial_number?[a.serial_number]:[]}),positions:itemRows.flatMap(i=>{const p=relationOne(i.vehicle_tyre_positions);return p?.position_label?[p.position_label]:[]}),totalAmount:toNumber(entry.total_amount),attachedVoucherId:link?.voucher_id??null,attachedVoucherNo:voucher?.expense_no??null,attachedVoucherDate:voucher?.expense_date??null}}));
   }
 
-  async function loadDriverEarnings() {
-    const { data, error } = await supabase.from("driver_earnings").select(`
-      id, adda_id, driver_id, vehicle_id, salary_date, salary_month, earning_type,
-      basic_salary, trip_pay, bonus_allowance, deduction_fine, gross_expense,
-      paid_amount, remaining_amount, payment_status, drivers(name), vehicles(vehicle_no)
-    `).gt("gross_expense", 0).order("salary_date", { ascending: false });
-    if (error) {
+  async function loadDriverEarnings(): Promise<VoucherDriverEarningOption[] | null> {
+    const request = ++driverEarningsLoadSequence.current;
+    setIsLoadingDriverEarnings(true);
+    setDriverEarningsLoadError("");
+    try {
+      const { data, error } = await supabase.from("driver_earnings").select(`
+        id, adda_id, driver_id, vehicle_id, salary_date, salary_month, earning_type, salary_run_id,
+        basic_salary, trip_pay, bonus_allowance, deduction_fine, gross_expense,
+        paid_amount, remaining_amount, payment_status, drivers(name), vehicles(vehicle_no)
+      `).gt("gross_expense", 0).order("salary_date", { ascending: false });
+      if (error) throw error;
+      const rows = (data ?? []) as unknown as VoucherDriverEarningDatabaseRow[];
+      const ids = rows.map((entry) => entry.id);
+      const linksResult = ids.length
+        ? await supabase.from("voucher_driver_earnings").select("driver_earning_id, voucher_id").in("driver_earning_id", ids)
+        : { data: [] as VoucherDriverEarningLinkRow[], error: null };
+      if (linksResult.error) throw linksResult.error;
+      const linkRows = (linksResult.data ?? []) as VoucherDriverEarningLinkRow[];
+      const linkCountByEarning = new Map<string, number>();
+      for (const link of linkRows) linkCountByEarning.set(link.driver_earning_id, (linkCountByEarning.get(link.driver_earning_id) ?? 0) + 1);
+      if ([...linkCountByEarning.values()].some((count) => count > 1)) {
+        throw new Error("A Driver earning has conflicting Voucher attachment records.");
+      }
+      const links = new Map(linkRows.map((link) => [link.driver_earning_id, link]));
+      const voucherIds = Array.from(new Set(linkRows.map((link) => link.voucher_id)));
+      const vouchersResult = voucherIds.length
+        ? await supabase.from("expenses").select("id, expense_no, expense_date").in("id", voucherIds)
+        : { data: [] as VoucherWorkshopMetadataRow[], error: null };
+      if (vouchersResult.error) throw vouchersResult.error;
+      const vouchers = new Map(((vouchersResult.data ?? []) as VoucherWorkshopMetadataRow[]).map((voucher) => [voucher.id, voucher]));
+      const mapped = rows.map((entry) => {
+        const link = links.get(entry.id);
+        const voucher = link ? vouchers.get(link.voucher_id) : undefined;
+        return {
+          id: entry.id,
+          addaId: entry.adda_id,
+          salaryRunId: entry.salary_run_id ?? null,
+          driverId: entry.driver_id,
+          driverName: relationOne(entry.drivers)?.name ?? "-",
+          salaryDate: entry.salary_date,
+          salaryMonth: entry.salary_month,
+          vehicleId: entry.vehicle_id,
+          vehicleNo: relationOne(entry.vehicles)?.vehicle_no ?? "-",
+          earningType: entry.earning_type,
+          basicSalary: toNumber(entry.basic_salary),
+          tripPay: toNumber(entry.trip_pay),
+          bonusAllowance: toNumber(entry.bonus_allowance),
+          deductionFine: toNumber(entry.deduction_fine),
+          grossExpense: toNumber(entry.gross_expense),
+          paidAmount: toNumber(entry.paid_amount),
+          remainingAmount: toNumber(entry.remaining_amount),
+          paymentStatus: entry.payment_status,
+          attachedVoucherId: link?.voucher_id ?? null,
+          attachedVoucherNo: voucher?.expense_no ?? null,
+          attachedVoucherDate: voucher?.expense_date ?? null,
+        };
+      });
+      if (request !== driverEarningsLoadSequence.current) return null;
+      setDriverEarnings(mapped);
+      return mapped;
+    } catch (error) {
       console.error("Unable to load Driver earnings for Voucher:", error);
-      setDriverEarnings([]);
-      return;
+      if (request === driverEarningsLoadSequence.current) {
+        setDriverEarnings([]);
+        setDriverEarningsLoadError(t("expenses.driverLink.loadFailed"));
+      }
+      return null;
+    } finally {
+      if (request === driverEarningsLoadSequence.current) setIsLoadingDriverEarnings(false);
     }
-    const rows = (data ?? []) as unknown as VoucherDriverEarningDatabaseRow[];
-    const ids = rows.map((entry) => entry.id);
-    const linksResult = ids.length
-      ? await supabase.from("voucher_driver_earnings").select("driver_earning_id, voucher_id").in("driver_earning_id", ids)
-      : { data: [] as VoucherDriverEarningLinkRow[], error: null };
-    if (linksResult.error) {
-      console.error("Unable to resolve Driver earning Voucher links:", linksResult.error);
-      setDriverEarnings([]);
-      return;
-    }
-    const linkRows = (linksResult.data ?? []) as VoucherDriverEarningLinkRow[];
-    const links = new Map(linkRows.map((link) => [link.driver_earning_id, link]));
-    const voucherIds = Array.from(new Set(linkRows.map((link) => link.voucher_id)));
-    const vouchersResult = voucherIds.length
-      ? await supabase.from("expenses").select("id, expense_no, expense_date").in("id", voucherIds)
-      : { data: [] as VoucherWorkshopMetadataRow[], error: null };
-    if (vouchersResult.error) {
-      console.error("Unable to resolve Driver-linked Voucher metadata:", vouchersResult.error);
-      setDriverEarnings([]);
-      return;
-    }
-    const vouchers = new Map(((vouchersResult.data ?? []) as VoucherWorkshopMetadataRow[]).map((voucher) => [voucher.id, voucher]));
-    setDriverEarnings(rows.map((entry) => {
-      const link = links.get(entry.id);
-      const voucher = link ? vouchers.get(link.voucher_id) : undefined;
-      return {
-        id: entry.id,
-        driverId: entry.driver_id,
-        driverName: relationOne(entry.drivers)?.name ?? "-",
-        salaryDate: entry.salary_date,
-        salaryMonth: entry.salary_month,
-        vehicleId: entry.vehicle_id,
-        vehicleNo: relationOne(entry.vehicles)?.vehicle_no ?? "-",
-        earningType: entry.earning_type,
-        basicSalary: toNumber(entry.basic_salary),
-        tripPay: toNumber(entry.trip_pay),
-        bonusAllowance: toNumber(entry.bonus_allowance),
-        deductionFine: toNumber(entry.deduction_fine),
-        grossExpense: toNumber(entry.gross_expense),
-        paidAmount: toNumber(entry.paid_amount),
-        remainingAmount: toNumber(entry.remaining_amount),
-        paymentStatus: entry.payment_status,
-        attachedVoucherId: link?.voucher_id ?? null,
-        attachedVoucherNo: voucher?.expense_no ?? null,
-        attachedVoucherDate: voucher?.expense_date ?? null,
-      };
-    }));
   }
 
   async function loadExpenseVouchers() {
@@ -1857,6 +1959,7 @@ export default function ExpensesPage() {
           *,
           vehicles(vehicle_no, owner_name),
           drivers(name),
+        loading_driver_selections(driver_id, position, drivers(name)),
           bookings(id, adda_id, booking_no, trip_type, bilty_group_id, vehicle_id, departure_date, arrival_date, freight, vehicle_freight, advance_vehicle)
         ),
         voucher_loadings(
@@ -1870,6 +1973,7 @@ export default function ExpensesPage() {
             driver_id,
             vehicles(vehicle_no, owner_name),
             drivers(name),
+            loading_driver_selections(driver_id, position, drivers(name)),
             bookings(id, adda_id, booking_no, trip_type, bilty_group_id, vehicle_id, departure_date, arrival_date, freight, vehicle_freight, advance_vehicle)
           )
         ),
@@ -2118,7 +2222,38 @@ export default function ExpensesPage() {
       alert(t("common.messages.loadFailed"));
       return;
     }
-    const manualDetails = (manualDetailsResult.data ?? []) as ManualVoucherDetailRecord[];
+    const manualDetailRows = (manualDetailsResult.data ?? []) as ManualVoucherDetailRecord[];
+    const manualDriverSelectionResult = manualDetailRows.length > 0
+      ? await supabase
+          .from("manual_voucher_driver_selections")
+          .select("voucher_id,driver_id,position")
+          .in("voucher_id", manualDetailRows.map((detail) => detail.voucher_id))
+          .order("position", { ascending: true })
+      : { data: [] as Array<{ voucher_id: number; driver_id: string; position: number }>, error: null };
+    if (manualDriverSelectionResult.error) {
+      logExpenseLoadQueryError(
+        "select saved Manual Voucher driver selections by voucher_id ordered by position",
+        "public.manual_voucher_driver_selections",
+        manualDriverSelectionResult.error
+      );
+      alert(t("common.messages.loadFailed"));
+      return;
+    }
+    const manualDriverIdsByVoucher = new Map<number, string[]>();
+    (manualDriverSelectionResult.data ?? []).forEach((selection) => {
+      const rows = manualDriverIdsByVoucher.get(Number(selection.voucher_id)) ?? [];
+      if (!rows.includes(String(selection.driver_id))) rows.push(String(selection.driver_id));
+      manualDriverIdsByVoucher.set(Number(selection.voucher_id), rows);
+    });
+    const manualDetails = manualDetailRows.map((detail) => ({
+      ...detail,
+      driver_ids: initialVehicleDriverIds({
+        isEditing: true,
+        savedDriverIds: manualDriverIdsByVoucher.get(Number(detail.voucher_id)) ?? [],
+        legacyDriverId: detail.driver_id,
+        assignedDriverIds: [],
+      }),
+    }));
     const manualSettlementResult = manualDetails.length > 0
       ? await supabase
           .from("manual_vehicle_chakkar_settlements")
@@ -2178,7 +2313,7 @@ export default function ExpensesPage() {
       manualAdjustmentsByVoucher.set(adjustment.voucher_id, rows);
     });
     const vehicleIds = Array.from(new Set(manualDetails.map((detail) => detail.vehicle_id)));
-    const driverIds = Array.from(new Set(manualDetails.flatMap((detail) => detail.driver_id ? [detail.driver_id] : [])));
+    const driverIds = Array.from(new Set(manualDetails.flatMap((detail) => detail.driver_ids ?? [])));
     const [manualVehicleResult, manualDriverResult] = await Promise.all([
       vehicleIds.length > 0
         ? supabase.from("vehicles").select("id, vehicle_no, owner_name").in("id", vehicleIds)
@@ -2222,7 +2357,8 @@ export default function ExpensesPage() {
           : [],
         vehicle_no: manualVehiclesById.get(detail.vehicle_id)?.vehicleNo ?? "-",
         vehicle_owner: manualVehiclesById.get(detail.vehicle_id)?.ownerName ?? null,
-        driver_name: detail.driver_id ? manualDriversById.get(detail.driver_id) ?? null : null,
+        driver_names: (detail.driver_ids ?? []).map((driverId) => manualDriversById.get(driverId) ?? ""),
+        driver_name: (detail.driver_ids ?? []).map((driverId) => manualDriversById.get(driverId)).filter((name): name is string => Boolean(name)).join(", ") || null,
         manual_voucher_freight_items: manualFreightByDetail.get(detail.id) ?? [],
       });
     });
@@ -2397,7 +2533,9 @@ export default function ExpensesPage() {
     setSelectedDriverEarningIds([]);
     setDescription("");
     setManualVehicleId("");
-    setManualDriverId("");
+    setManualDriverIds([]);
+    setManualAssignedDriverIds([]);
+    setManualAssignmentError("");
     setManualChakkarDays("");
     setManualDepartureDate("");
     setManualArrivalDate("");
@@ -2411,6 +2549,7 @@ export default function ExpensesPage() {
     setExpenseItems([createEmptyExpenseItem()]);
     setManualSourceEditTarget(null);
     setEditingId(null);
+    setLoadingDieselRetryRequiresReload(false);
   }
 
   function updateManualFreightRow(clientId: string, field: "amount" | "description", value: string) {
@@ -2459,6 +2598,10 @@ export default function ExpensesPage() {
     setSelectedMovementGroupId(null);
     setExpenseItems([createEmptyExpenseItem()]);
     if (nextMode === "manual") {
+      setManualVehicleId("");
+      setManualDriverIds([]);
+      setManualAssignedDriverIds([]);
+      setManualAssignmentError("");
       setManualDepartureDate("");
       setManualArrivalDate("");
       setHasPersistedManualDates(false);
@@ -2477,7 +2620,9 @@ export default function ExpensesPage() {
       setManualDieselRows([]);
     } else {
       setManualVehicleId("");
-      setManualDriverId("");
+      setManualDriverIds([]);
+      setManualAssignedDriverIds([]);
+      setManualAssignmentError("");
       setManualChakkarDays("");
       setManualDepartureDate("");
       setManualArrivalDate("");
@@ -2499,6 +2644,8 @@ export default function ExpensesPage() {
   }
 
   function handleDeleteExpenseItem(rowId: number) {
+    const itemToDelete = expenseItems.find((item) => item.rowId === rowId);
+    if (itemToDelete?.dbId && preservedLoadingDieselExpenseItemIdSet.has(itemToDelete.dbId)) return;
     if (expenseItems.find((item) => item.rowId === rowId)?.expenseType === "Workshop") {
       setSelectedWorkshopEntryIds([]);
       setWorkshopMode("existing");
@@ -2525,6 +2672,8 @@ export default function ExpensesPage() {
     field: keyof ExpenseItemRow,
     value: string
   ) {
+    const itemToChange = expenseItems.find((item) => item.rowId === rowId);
+    if (itemToChange?.dbId && preservedLoadingDieselExpenseItemIdSet.has(itemToChange.dbId)) return;
     if (field === "expenseType" && value !== "Workshop" && expenseItems.find((item) => item.rowId === rowId)?.expenseType === "Workshop") {
       setSelectedWorkshopEntryIds([]);
       setWorkshopMode("existing");
@@ -2799,7 +2948,26 @@ export default function ExpensesPage() {
     const uniqueIds = Array.from(new Set(ids));
     const total = eligibleDriverEarnings.filter((entry) => uniqueIds.includes(entry.id)).reduce((sum, entry) => sum + entry.grossExpense, 0);
     setSelectedDriverEarningIds(uniqueIds);
-    setExpenseItems((items) => items.map((item) => item.expenseType === "Driver Salary" ? { ...item, amount: total > 0 ? String(total) : "" } : item));
+    if (voucherMode !== "manual") {
+      setExpenseItems((items) => items.map((item) => item.expenseType === "Driver Salary" ? { ...item, amount: total > 0 ? String(total) : "" } : item));
+    }
+  }
+
+  async function handleManualDriverEarningsCreated(ids: string[]) {
+    const refreshed = await loadDriverEarnings();
+    if (!refreshed || !activeVoucherAddaId || !activeVoucherVehicleId) {
+      throw new Error(t("expenses.manual.driverSalary.createdSelectFailed"));
+    }
+    const refreshedEligible = refreshed.filter((entry) =>
+      entry.addaId === activeVoucherAddaId &&
+      entry.vehicleId === activeVoucherVehicleId &&
+      (entry.attachedVoucherId === null || entry.attachedVoucherId === editingId)
+    );
+    const foundIds = ids.filter((id) => refreshedEligible.some((entry) => entry.id === id));
+    if (foundIds.length !== ids.length) {
+      throw new Error(t("expenses.manual.driverSalary.createdSelectFailed"));
+    }
+    setSelectedDriverEarningIds((current) => Array.from(new Set([...current, ...foundIds])));
   }
 
   function validateExpenseVoucher(fuelLoading: LoadingRecord | null = selectedLoading) {
@@ -3209,6 +3377,12 @@ export default function ExpensesPage() {
     fuelLoading: LoadingRecord | null
   ) {
     const sourceItems = expenseItems.filter((item) => {
+      if (item.dbId && preservedLoadingDieselExpenseItemIdSet.has(item.dbId)) return false;
+      // Overall Voucher salary is reconciled with its earning links by the
+      // protected sync RPC, not by this separate editable expense-item insert.
+      if (voucherMode === "bilty" && item.expenseType === "Driver Salary") {
+        return false;
+      }
       if (workshopMode === "create" && item.expenseType === "Workshop") {
         return false;
       }
@@ -3239,12 +3413,17 @@ export default function ExpensesPage() {
 
     if (error) throw new Error(error.message);
 
-    await createDieselEntries(
-      expenseId,
-      (data ?? []) as ExpenseItemRecord[],
-      sourceItems,
-      fuelLoading
-    );
+    try {
+      await createDieselEntries(
+        expenseId,
+        (data ?? []) as ExpenseItemRecord[],
+        sourceItems,
+        fuelLoading
+      );
+    } catch (error) {
+      if (fuelLoading) setLoadingDieselRetryRequiresReload(true);
+      throw error;
+    }
   }
   async function createWorkshopEntryFromVoucher(expenseId: number, manual = false) {
     if (workshopMode !== "create") return null;
@@ -3418,6 +3597,7 @@ export default function ExpensesPage() {
   }
 
   async function handleSaveExpenseVoucher() {
+    if (voucherMode === "manual" && isLoadingManualAssignments) return;
     setIsSaving(true);
     let workshopLinkSyncFailed = false;
     let oilLinkSyncFailed = false;
@@ -3466,6 +3646,24 @@ export default function ExpensesPage() {
           alert(t("expenses.manual.validation.vehicleRequired"));
           return;
         }
+        if (isLoadingDriverEarnings || driverEarningsLoadError) {
+          alert(driverEarningsLoadError || t("common.messages.loadFailed"));
+          return;
+        }
+        const selectedManualEarnings = eligibleDriverEarnings.filter((entry) => selectedDriverEarningIds.includes(entry.id));
+        if (selectedManualEarnings.length !== selectedDriverEarningIds.length) {
+          alert(t("expenses.manual.driverSalary.selectionUnavailable"));
+          return;
+        }
+        if (selectedManualEarnings.some((entry) => !Number.isFinite(entry.grossExpense) || entry.grossExpense <= 0)) {
+          alert(t("expenses.driverLink.validation.amountMismatch"));
+          return;
+        }
+        const selectedSalaryTotal = selectedManualEarnings.reduce((sum, entry) => sum + entry.grossExpense, 0);
+        if (selectedManualEarnings.length > 0 && (selectedSalaryTotal <= 0 || Math.abs(selectedSalaryTotal * 100 - Math.round(selectedSalaryTotal * 100)) > 0.000001)) {
+          alert(t("expenses.driverLink.validation.amountMismatch"));
+          return;
+        }
         if (!Number.isSafeInteger(days) || days <= 0) {
           alert(t("expenses.manual.validation.daysPositiveWhole"));
           return;
@@ -3489,6 +3687,10 @@ export default function ExpensesPage() {
         }
         if (freightRows.length === 0) {
           alert(t("expenses.manual.validation.freightRequired"));
+          return;
+        }
+        if (!activeVoucherAddaId) {
+          alert(t("expenses.manual.validation.vehicleRequired"));
           return;
         }
 
@@ -3515,6 +3717,13 @@ export default function ExpensesPage() {
           alert(t("expenses.manual.validation.dieselFieldsInvalid"));
           return;
         }
+        const requestIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const dieselRequestIds = dieselPayload.map(({ row }) => row.requestId);
+        if (dieselRequestIds.some((requestId) => !requestIdPattern.test(requestId))
+          || new Set(dieselRequestIds).size !== dieselRequestIds.length) {
+          alert(t("expenses.manual.validation.dieselRequestIdInvalid"));
+          return;
+        }
 
         const manualExpenseRows = expenseItems.filter((item) =>
           item.expenseType.trim() || item.amount.trim() || item.remarks.trim()
@@ -3538,9 +3747,24 @@ export default function ExpensesPage() {
           });
         }
 
-        const { data: savedManualVoucherId, error: manualSaveError } = await supabase.rpc(
-          "save_manual_voucher_phase2_with_dates",
+        if (!manualDieselSaveRequestIdRef.current) {
+          try {
+            manualDieselSaveRequestIdRef.current = window.sessionStorage.getItem("ut.manual-diesel-voucher-save-request");
+          } catch {
+            manualDieselSaveRequestIdRef.current = null;
+          }
+          manualDieselSaveRequestIdRef.current ??= crypto.randomUUID();
+          try {
+            window.sessionStorage.setItem("ut.manual-diesel-voucher-save-request", manualDieselSaveRequestIdRef.current);
+          } catch {
+            // Keep the request stable for this page even if session storage is unavailable.
+          }
+        }
+        const { data: manualSaveData, error: manualSaveError } = await supabase.rpc(
+          "save_manual_voucher_draft_with_diesel",
           {
+            p_request_id: manualDieselSaveRequestIdRef.current,
+            p_adda_id: activeVoucherAddaId,
             p_voucher_id: editingId,
             p_expense_no: expenseNo.trim(),
             p_voucher_date: expenseDate,
@@ -3557,46 +3781,74 @@ export default function ExpensesPage() {
               sequence_no: sequenceNo,
             })),
             p_expense_items: manualExpensePayload,
+            p_diesel_rows: dieselPayload.map(({ row, entryDate, liters, rate, paidAmount }) => ({
+              diesel_entry_id: row.dieselEntryId,
+              request_id: row.requestId,
+              entry_date: entryDate,
+              petrol_pump_id: row.petrolPumpId,
+              liters,
+              rate,
+              slip_no: row.slipNo.trim() || null,
+              remarks: row.remarks.trim() || null,
+              payment_date: paidAmount > 0 ? row.paymentDate : null,
+              paid_amount: paidAmount,
+              payment_method: paidAmount > 0 ? row.paymentMethod : null,
+              payment_reference: row.paymentReference.trim() || null,
+              payment_remarks: row.paymentRemarks.trim() || null,
+            })),
           }
         );
         if (manualSaveError) throw new Error(manualSaveError.message);
-        const savedId = Number(savedManualVoucherId);
+        const saveResult = manualSaveData as {
+          voucher_id?: number | string;
+          request_conflict?: boolean;
+          diesel_entries?: Array<{ request_id: string; diesel_entry_id: number | string }>;
+        } | null;
+        const savedId = Number(saveResult?.voucher_id);
         if (!Number.isSafeInteger(savedId) || savedId <= 0) {
           throw new Error("Manual Voucher save returned an invalid identifier.");
         }
+        const savedDieselIds = new Map((saveResult?.diesel_entries ?? []).map((entry) => [
+          entry.request_id,
+          Number(entry.diesel_entry_id),
+        ]));
+        if (dieselPayload.some(({ row }) => {
+          const dieselId = savedDieselIds.get(row.requestId);
+          return !Number.isSafeInteger(dieselId) || (dieselId ?? 0) <= 0;
+        })) {
+          throw new Error("Manual Diesel save returned an incomplete result.");
+        }
+        setManualDieselRows((rows) => rows.map((row) => {
+          const dieselEntryId = savedDieselIds.get(row.requestId);
+          return dieselEntryId ? { ...row, dieselEntryId } : row;
+        }));
         setEditingId(savedId);
         if (dateState === "valid") setHasPersistedManualDates(true);
-
-        for (const diesel of dieselPayload) {
-          const { data: savedDieselId, error: dieselSaveError } = await supabase.rpc(
-            "save_manual_voucher_diesel_with_payment",
-            {
-              p_voucher_id: savedId,
-              p_diesel_entry_id: diesel.row.dieselEntryId,
-              p_request_id: diesel.row.requestId,
-              p_entry_date: diesel.entryDate,
-              p_petrol_pump_id: diesel.row.petrolPumpId,
-              p_liters: diesel.liters,
-              p_rate: diesel.rate,
-              p_slip_no: diesel.row.slipNo.trim() || null,
-              p_remarks: diesel.row.remarks.trim() || null,
-              p_payment_date: diesel.paidAmount > 0 ? diesel.row.paymentDate : null,
-              p_paid_amount: diesel.paidAmount,
-              p_payment_method: diesel.paidAmount > 0 ? diesel.row.paymentMethod : null,
-              p_payment_reference: diesel.row.paymentReference.trim() || null,
-              p_payment_remarks: diesel.row.paymentRemarks.trim() || null,
-            }
-          );
-          if (dieselSaveError) throw new Error(dieselSaveError.message);
-          const dieselEntryId = Number(savedDieselId);
-          if (!Number.isSafeInteger(dieselEntryId) || dieselEntryId <= 0) {
-            throw new Error("Manual Diesel save returned an invalid identifier.");
-          }
-          setManualDieselRows((rows) => rows.map((row) => row.clientId === diesel.row.clientId
-            ? { ...row, dieselEntryId }
-            : row
-          ));
+        const { error: manualDriverSelectionError } = await supabase.rpc("sync_manual_voucher_driver_selections", {
+          p_voucher_id: savedId,
+          p_adda_id: activeVoucherAddaId,
+          p_driver_ids: manualDriverIds,
+        } as never);
+        if (manualDriverSelectionError) {
+          console.error("Manual Voucher driver selection synchronization failed:", {
+            code: manualDriverSelectionError.code,
+            message: manualDriverSelectionError.message,
+            details: manualDriverSelectionError.details,
+            hint: manualDriverSelectionError.hint,
+            voucherId: savedId,
+          });
+          throw new Error(manualDriverSelectionError.message);
         }
+        if (saveResult?.request_conflict) {
+          manualDieselSaveRequestIdRef.current = null;
+          try { window.sessionStorage.removeItem("ut.manual-diesel-voucher-save-request"); } catch { /* request result is known */ }
+          alert(t("expenses.manual.messages.dieselPriorSaveRecovered"));
+          return;
+        }
+        // The header and all Diesel rows committed atomically. Any later source
+        // synchronization can be retried as an edit with a fresh request key.
+        manualDieselSaveRequestIdRef.current = null;
+        try { window.sessionStorage.removeItem("ut.manual-diesel-voucher-save-request"); } catch { /* request result is known */ }
 
         let manualWorkshopIds = selectedWorkshopEntryIds;
         let manualOilIds = selectedOilEntryIds;
@@ -3660,9 +3912,26 @@ export default function ExpensesPage() {
           throw new Error(manualSourceSyncError.message);
         }
 
+        const { error: manualDriverLinkError } = await supabase.rpc("sync_voucher_driver_earnings", {
+          p_voucher_id: savedId,
+          p_driver_earning_ids: selectedDriverEarningIds,
+        });
+        if (manualDriverLinkError) {
+          console.error("Manual Voucher Driver earning attachment RPC failed", {
+            code: manualDriverLinkError.code,
+            message: manualDriverLinkError.message,
+            details: manualDriverLinkError.details,
+            hint: manualDriverLinkError.hint,
+            voucherId: savedId,
+            driverEarningIds: selectedDriverEarningIds,
+          });
+          driverLinkSyncFailed = true;
+          throw new Error(manualDriverLinkError.message);
+        }
+
         alert(t(editingId ? "expenses.messages.manualUpdated" : "expenses.messages.manualSaved"));
         resetForm();
-        await Promise.all([loadExpenseVouchers(), loadWorkshopEntries(), loadOilEntries(), loadTyreEntries()]);
+        await Promise.all([loadExpenseVouchers(), loadWorkshopEntries(), loadOilEntries(), loadTyreEntries(), loadDriverEarnings()]);
         return;
       }
 
@@ -3670,6 +3939,17 @@ export default function ExpensesPage() {
       if (selectedMovementGroupId && effectiveLoadings.length === 0) {
         effectiveLoadings = await prepareMovementGroupLoadings(selectedMovementGroupId);
         setSelectedLoadingIds(effectiveLoadings.map((loading) => String(loading.id)));
+      }
+
+      if (editingId !== null && preservedLoadingDieselExpenseItemIds.length > 0) {
+        const persistedLoadingIds = new Set((expenseVouchers.find((voucher) => voucher.id === editingId)?.diesel_entries ?? [])
+          .filter((diesel) => diesel.loading_id !== null)
+          .map((diesel) => String(diesel.loading_id)));
+        const submittedLoadingIds = new Set(effectiveLoadings.map((loading) => String(loading.id)));
+        if (Array.from(persistedLoadingIds).some((loadingId) => !submittedLoadingIds.has(loadingId))) {
+          alert(t("expenses.diesel.savedLoadingLinkRequired"));
+          return;
+        }
       }
 
       const effectiveLoading = effectiveLoadings[0] ?? null;
@@ -3694,12 +3974,22 @@ export default function ExpensesPage() {
       }
 
       if (editingId) {
-        const { error: deleteItemsError } = await supabase
-          .from("expense_items")
-          .delete()
-          .eq("expense_id", editingId);
+        const replaceableExpenseItemIds = expenseItems.flatMap((item) =>
+          item.dbId !== undefined
+            && item.expenseType !== "Driver Salary"
+            && !preservedLoadingDieselExpenseItemIdSet.has(item.dbId)
+            ? [item.dbId]
+            : []
+        );
+        if (replaceableExpenseItemIds.length > 0) {
+          const { error: deleteItemsError } = await supabase
+            .from("expense_items")
+            .delete()
+            .eq("expense_id", editingId)
+            .in("id", replaceableExpenseItemIds);
 
-        if (deleteItemsError) throw new Error(deleteItemsError.message);
+          if (deleteItemsError) throw new Error(deleteItemsError.message);
+        }
 
         await insertExpenseItems(editingId, effectiveLoading);
 
@@ -3802,7 +4092,7 @@ export default function ExpensesPage() {
             throw new Error(tyreLinkError.message);
           }
         }
-        const { error: driverLinkError } = await supabase.rpc("sync_voucher_driver_earnings", {
+        const { error: driverLinkError } = await supabase.rpc("sync_overall_voucher_driver_earnings", {
           p_voucher_id: editingId, p_driver_earning_ids: selectedDriverEarningIds,
         });
         if (driverLinkError) {
@@ -3896,7 +4186,7 @@ export default function ExpensesPage() {
           throw new Error(tyreLinkError.message);
         }
       }
-      const { error: driverLinkError } = await supabase.rpc("sync_voucher_driver_earnings", {
+      const { error: driverLinkError } = await supabase.rpc("sync_overall_voucher_driver_earnings", {
         p_voucher_id: expenseId, p_driver_earning_ids: selectedDriverEarningIds,
       });
       if (driverLinkError) {
@@ -3949,9 +4239,16 @@ export default function ExpensesPage() {
       setTyreMode("existing");
       setPendingTyreCreatePayload(null);
       setManualSourceCreatedTotals({});
-      setSelectedDriverEarningIds([]);
+      setSelectedDriverEarningIds((voucher.voucher_driver_earnings ?? []).map((link) => link.driver_earning_id));
       setManualVehicleId(detail.vehicle_id);
-      setManualDriverId(detail.driver_id ?? "");
+      setManualDriverIds(initialVehicleDriverIds({
+        isEditing: true,
+        savedDriverIds: detail.driver_ids ?? [],
+        legacyDriverId: detail.driver_id,
+        assignedDriverIds: [],
+      }));
+      setManualAssignedDriverIds([]);
+      setManualAssignmentError("");
       setManualChakkarDays(String(detail.chakkar_days));
       setManualDepartureDate(detail.departure_date ?? "");
       setManualArrivalDate(detail.arrival_date ?? "");
@@ -3989,7 +4286,7 @@ export default function ExpensesPage() {
         .map((diesel) => ({
           clientId: `diesel-${diesel.id}`,
           dieselEntryId: diesel.id,
-          requestId: diesel.manual_request_id ?? crypto.randomUUID(),
+          requestId: diesel.manual_request_id ?? "",
           entryDate: diesel.entry_date,
           petrolPumpId: diesel.petrol_pump_id,
           liters: String(diesel.liters ?? ""),
@@ -4076,7 +4373,7 @@ export default function ExpensesPage() {
           petrolPumpId: diesel?.petrol_pump_id ?? "",
           liters: diesel ? String(diesel.liters ?? "") : "",
           rate: diesel ? String(diesel.rate ?? "") : "",
-          paidAmount: diesel ? String(diesel.paid_amount ?? "") : "",
+          paidAmount: diesel ? String(diesel.legacy_paid_amount ?? diesel.paid_amount ?? "") : "",
           slipNo: diesel?.slip_no ?? "",
         };
 
@@ -4416,7 +4713,15 @@ export default function ExpensesPage() {
         route: loading?.route ?? null,
         vehicleNo: loading?.vehicles?.vehicle_no ?? relationOne(booking.vehicles)?.vehicle_no ?? null,
         vehicleOwner: loading?.vehicles?.owner_name ?? relationOne(booking.vehicles)?.owner_name ?? null,
-        driverName: loading?.drivers?.name ?? null,
+        driverName: loading
+          ? [...(loading.loading_driver_selections ?? [])]
+              .sort((left, right) => left.position - right.position)
+              .flatMap((selection) => {
+                const relation = selection.drivers;
+                const driver = Array.isArray(relation) ? relation[0] : relation;
+                return driver?.name ? [driver.name] : [];
+              }).join(", ") || loading.drivers?.name || null
+          : null,
         loadingDate: loading?.loading_date ?? null,
         departureDate: booking.departure_date ?? null,
         arrivalDate: booking.arrival_date ?? null,
@@ -5324,6 +5629,9 @@ export default function ExpensesPage() {
           onAddExpenseItem={handleAddExpenseItem}
           onDeleteExpenseItem={handleDeleteExpenseItem}
           onExpenseItemChange={onExpenseItemChange}
+          lockedDieselExpenseItemIds={preservedLoadingDieselExpenseItemIds}
+          isSaveBlocked={loadingDieselRetryRequiresReload}
+          saveBlockedMessage={t("expenses.diesel.retryAfterReload")}
           onSave={handleSaveExpenseVoucher}
           isSaving={isSaving || isPreparingMovementLoading}
         />
@@ -5362,23 +5670,22 @@ export default function ExpensesPage() {
 
               <label className="font-bold text-slate-900">
                 {t("common.vehicle")}
-                <select value={manualVehicleId} onChange={(event) => {
-                  const nextVehicleId = event.target.value;
-                  setManualVehicleId(nextVehicleId);
-                  const nextAddaId = manualVehicles.find((vehicle) => vehicle.id === nextVehicleId)?.adda_id;
-                  if (manualDrivers.find((driver) => driver.id === manualDriverId)?.adda_id !== nextAddaId) setManualDriverId("");
-                }} className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-3 font-medium" required>
+                <select value={manualVehicleId} onChange={(event) => void handleManualVehicleChange(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-3 font-medium" required>
                   <option value="">{t("expenses.manual.selectVehicle")}</option>
                   {manualVehicles.map((vehicle) => <option key={vehicle.id} value={vehicle.id}>{vehicle.vehicle_no}</option>)}
                 </select>
               </label>
-              <label className="font-bold text-slate-900">
-                {t("expenses.manual.driverOptional")}
-                <select value={manualDriverId} onChange={(event) => setManualDriverId(event.target.value)} className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-3 font-medium" disabled={!manualVehicleId}>
-                  <option value="">{t("expenses.manual.noDriver")}</option>
-                  {manualDrivers.filter((driver) => driver.adda_id === manualVehicles.find((vehicle) => vehicle.id === manualVehicleId)?.adda_id).map((driver) => <option key={driver.id} value={driver.id}>{driver.name}</option>)}
-                </select>
-              </label>
+              <div className="md:col-span-2 xl:col-span-4">
+                <VehicleAssignedDriverSelector
+                  drivers={manualDrivers.filter((driver) => driver.adda_id === manualVehicle?.adda_id)}
+                  selectedIds={manualDriverIds}
+                  assignedIds={manualAssignedDriverIds}
+                  onChange={setManualDriverIds}
+                  disabled={isSaving || !manualVehicleId}
+                  loading={isLoadingManualAssignments}
+                  error={manualAssignmentError}
+                />
+              </div>
 
               <VoiceTypingField fieldLabel={t("expenses.manual.chakkarDays")} mode="amount"><label className="font-bold text-slate-900">
                 {t("expenses.manual.chakkarDays")}
@@ -5436,6 +5743,29 @@ export default function ExpensesPage() {
                 })}
                 <div className="border-t border-blue-200 pt-3 text-lg font-black text-blue-950 sm:col-span-2">{t("expenses.manual.totalFreight")}: <span dir="ltr">Rs. {money(manualTotalFreight)}</span></div>
               </div>
+            </div>
+
+            <div className="space-y-4">
+              <VoucherDriverEarningSelector
+                entries={eligibleDriverEarnings}
+                selectedIds={selectedDriverEarningIds}
+                onChange={handleDriverEarningSelectionChange}
+                loading={isLoadingDriverEarnings}
+                error={driverEarningsLoadError}
+              />
+              <ManualVoucherDriverSalaryComposer
+                addaId={activeVoucherAddaId}
+                vehicleId={activeVoucherVehicleId}
+                vehicleNo={manualVehicle?.vehicle_no ?? ""}
+                voucherDate={expenseDate}
+                drivers={manualDrivers}
+                defaultDriverId={manualDriverId}
+                eligibleEarnings={eligibleDriverEarnings}
+                selectedIds={selectedDriverEarningIds}
+                onSelectIds={handleDriverEarningSelectionChange}
+                onCreated={handleManualDriverEarningsCreated}
+                disabled={isSaving}
+              />
             </div>
 
             <section className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
