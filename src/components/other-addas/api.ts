@@ -225,6 +225,9 @@ const dueDateCorrectionShape = {
   previous_due_date: nullableDate, new_due_date: dateText, reason: text,
   request_id: id, corrected_by: id, corrected_at: text,
 } satisfies Record<keyof OtherAddaBiltyDueDateCorrection, Validator>;
+const latestDueDateShape = {
+  obligation_transaction_id: id, new_due_date: dateText,
+} satisfies Record<"obligation_transaction_id" | "new_due_date", Validator>;
 const duplicateShape = {
   id, adda_name: text, mobile: nullableText, city: nullableText, status: oneOf("active", "archived"),
   name_match: (v: unknown) => typeof v === "boolean", mobile_match: (v: unknown) => typeof v === "boolean",
@@ -382,7 +385,18 @@ export async function getLatestOtherAddaBiltyDueDates(
   if (ids.length === 0) return latest;
   let offset = 0;
   while (true) {
-    const batch = await listOtherAddaBiltyDueDateCorrections({ adda_id: addaId, obligation_transaction_ids: ids, offset, limit: 1000 });
+    // The Bilty foundation needs only the effective date. Do not make it depend on
+    // unrelated historical audit fields such as previous_due_date; the full history
+    // endpoint above continues validating every audit field strictly.
+    const batch = await result(
+      supabase.from("other_adda_bilty_due_date_corrections")
+        .select("obligation_transaction_id,new_due_date")
+        .eq("adda_id", uuid(addaId, "Adda filter"))
+        .in("obligation_transaction_id", ids)
+        .order("corrected_at", { ascending: false }).order("id", { ascending: false })
+        .range(offset, offset + 999),
+      (data) => rows<Pick<OtherAddaBiltyDueDateCorrection, "obligation_transaction_id" | "new_due_date">>(data, latestDueDateShape),
+    );
     for (const row of batch) if (!latest.has(row.obligation_transaction_id)) latest.set(row.obligation_transaction_id, row.new_due_date);
     if (batch.length < 1000 || latest.size === ids.length) return latest;
     offset += batch.length;

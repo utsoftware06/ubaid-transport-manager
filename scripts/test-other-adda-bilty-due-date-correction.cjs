@@ -2,6 +2,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const ts = require("typescript");
 
 const root = path.resolve(__dirname, "..");
 const read = (relative) => fs.readFileSync(path.join(root, relative), "utf8");
@@ -84,6 +86,19 @@ const checks = [
     assert.match(api, /from\("other_adda_bilty_due_date_corrections"\)/);
     assert.match(api, /\.eq\("adda_id"/);
     assert.match(api, /supabase\.rpc\("correct_other_adda_bilty_due_date"/);
+  }],
+  ["Bilty effective-date lookup ignores unrelated malformed audit dates but keeps the new date strict", () => {
+    const validatorSource = api.match(/const dateText: Validator = \(v\) => \{[\s\S]*?\n\};/);
+    assert.ok(validatorSource, "dateText validator source was not found");
+    const compiledValidator = ts.transpile(`type Validator = (value: unknown) => boolean;\n${validatorSource[0]}\nglobalThis.dateText = dateText;`);
+    const context = {};
+    vm.runInNewContext(compiledValidator, context);
+    assert.equal(context.dateText("20276-01-07"), false, "malformed previous_due_date should remain invalid under the full-history contract");
+    assert.equal(context.dateText("2027-01-07"), true, "the valid corrected date should pass");
+    assert.match(api, /const dueDateCorrectionShape = \{[\s\S]*?previous_due_date: nullableDate, new_due_date: dateText/);
+    assert.match(api, /const latestDueDateShape = \{\s*obligation_transaction_id: id, new_due_date: dateText,/);
+    assert.match(api, /\.select\("obligation_transaction_id,new_due_date"\)[\s\S]*?\.eq\("adda_id"[\s\S]*?\.in\("obligation_transaction_id", ids\)/);
+    assert.match(api, /getLatestOtherAddaBiltyDueDates[\s\S]*?latestDueDateShape/);
   }],
   ["Bilty manager overlays correction and exposes action only to active admins", () => {
     assert.match(manager, /getLatestOtherAddaBiltyDueDates/);
