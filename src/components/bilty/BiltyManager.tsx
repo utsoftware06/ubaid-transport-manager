@@ -7,6 +7,7 @@ import {
   Eye,
   FileText,
   MapPin,
+  Minus,
   Package,
   Pencil,
   Plus,
@@ -32,15 +33,17 @@ import {
   getParchiVehicleSettlementTotalsForBookings,
   type VehicleSettlementDisplay,
 } from "@/lib/parchi/vehicleSettlement";
-import { listOtherAddas } from "@/components/other-addas/api";
+import { getLatestOtherAddaBiltyDueDates, listOtherAddas, mapOtherAddaError } from "@/components/other-addas/api";
 import type { OtherAdda } from "@/components/other-addas/types";
 
 import ChakkarDetailsModal, { sortChakkarBilties } from "./ChakkarDetailsModal";
 import BiltyDetailsModal from "./BiltyDetailsModal";
+import OtherAddaBiltyDueDateCorrectionModal from "@/components/other-addas/OtherAddaBiltyDueDateCorrectionModal";
 import BiltyTemplatePrint from "./BiltyTemplatePrint";
 import LocationSearchField from "./LocationSearchField";
 import { getOpenMovementGroups, movementGroupReference } from "./movementGroups";
 import { printBilty } from "./BiltyPrint";
+import { addBiltyLocationDraft, biltyLocationIds, biltyLocationNames, formatBiltyLocationNames, removeBiltyLocationDraft, restoreBiltyLocationDrafts, validateBiltyLocationDrafts } from "./locationStops";
 import {
   applyBiltyPatch,
   createEmptyBiltyForm,
@@ -53,6 +56,8 @@ import type {
   BiltyItemDraft,
   BiltyItemRow,
   BiltyLoadingCreationResult,
+  BiltyLocationSide,
+  BiltyLocationStopRow,
   BiltyMovementGroup,
   BiltyRow,
   VehicleOption,
@@ -109,6 +114,17 @@ type PaymentDraft = {
   method: string;
   referenceNo: string;
   remarks: string;
+};
+
+type DueDateCorrectionTarget = {
+  addaId: string;
+  bookingId: string;
+  bookingNo: string;
+  otherAddaId: string;
+  otherAddaName: string;
+  obligationTransactionId: string;
+  transactionDate: string;
+  currentDueDate: string | null;
 };
 
 function relation<T>(value: T | T[] | null | undefined): T | null {
@@ -192,6 +208,8 @@ export default function BiltyManager() {
   const linkedEvidenceAddaIdRef = useRef("");
   const linkedOtherAddaBookingIdsRef = useRef<Set<string>>(new Set());
   const otherAddaDueDatesByBookingIdRef = useRef<Record<string, string | null>>({});
+  const otherAddaObligationIdsByBookingIdRef = useRef<Record<string, string>>({});
+  const otherAddaTransactionDatesByBookingIdRef = useRef<Record<string, string>>({});
   const loadedBrokerAddaIdRef = useRef("");
   const brokerLoadRequestRef = useRef(0);
   const loadedOtherAddaTenantRef = useRef("");
@@ -207,6 +225,11 @@ export default function BiltyManager() {
   const [brokers, setBrokers] = useState<BrokerRow[]>([]);
   const [otherAddas, setOtherAddas] = useState<OtherAdda[]>([]);
   const [linkedOtherAddaBookingIds, setLinkedOtherAddaBookingIds] = useState<Set<string>>(() => new Set());
+  const [otherAddaDueDatesByBookingId, setOtherAddaDueDatesByBookingId] = useState<Record<string, string | null>>({});
+  const [otherAddaObligationIdsByBookingId, setOtherAddaObligationIdsByBookingId] = useState<Record<string, string>>({});
+  const [otherAddaTransactionDatesByBookingId, setOtherAddaTransactionDatesByBookingId] = useState<Record<string, string>>({});
+  const [otherAddaDueDateCorrectionAvailable, setOtherAddaDueDateCorrectionAvailable] = useState(false);
+  const [dueDateCorrectionTarget, setDueDateCorrectionTarget] = useState<DueDateCorrectionTarget | null>(null);
   const [vehicles, setVehicles] = useState<VehicleOption[]>([]);
   const [addaDrivers, setAddaDrivers] = useState<BiltyDriverOption[]>([]);
   const addaDriversRef = useRef<BiltyDriverOption[]>([]);
@@ -315,6 +338,12 @@ export default function BiltyManager() {
     linkedEvidenceAddaIdRef.current = "";
     linkedOtherAddaBookingIdsRef.current = new Set();
     otherAddaDueDatesByBookingIdRef.current = {};
+    otherAddaObligationIdsByBookingIdRef.current = {};
+    otherAddaTransactionDatesByBookingIdRef.current = {};
+    setOtherAddaDueDatesByBookingId({});
+    setOtherAddaObligationIdsByBookingId({});
+    setOtherAddaTransactionDatesByBookingId({});
+    setOtherAddaDueDateCorrectionAvailable(false);
     setLinkedOtherAddaBookingIds(new Set());
     try {
       const { data: authData, error: authError } = await supabase.auth.getUser();
@@ -409,8 +438,31 @@ export default function BiltyManager() {
         return { id: row.id, adda_id: row.adda_id, outbound_bilty_id: row.outbound_bilty_id, status: row.status, outbound_bilty_no: outbound?.booking_no ?? "-", outbound_vehicle_id: outbound?.vehicle_id ?? "", outbound_vehicle_no: outboundVehicle?.vehicle_no ?? "-" } as BiltyMovementGroup;
       });
       const groupMap = new Map(groupRows.map((group) => [group.id, group]));
-      const loadedBilties = ((results[5].data ?? []) as BiltyRow[]).map((bilty) => ({
+      const baseBilties = (results[5].data ?? []) as BiltyRow[];
+      const locationStopsByBookingId = new Map<string, BiltyLocationStopRow[]>();
+      const locationBookingIds = baseBilties.map((bilty) => bilty.id);
+      for (let offset = 0; offset < locationBookingIds.length; offset += 100) {
+        const batchIds = locationBookingIds.slice(offset, offset + 100);
+        const { data: stopRows, error: stopError } = await supabase
+          .from("bilty_location_stops")
+          .select("booking_id, adda_id, location_side, sequence_no, location_id, location:pakistan_locations!bilty_location_stops_location_id_fkey(id, name, location_type)")
+          .in("booking_id", batchIds)
+          .order("sequence_no", { ascending: true });
+        if (stopError) throw stopError;
+        const addaByBooking = new Map(baseBilties.map((bilty) => [bilty.id, bilty.adda_id]));
+        for (const stop of (stopRows ?? []) as BiltyLocationStopRow[]) {
+          if (addaByBooking.get(stop.booking_id) !== stop.adda_id) {
+            throw new Error("Bilty location response Adda scope mismatch.");
+          }
+          locationStopsByBookingId.set(stop.booking_id, [
+            ...(locationStopsByBookingId.get(stop.booking_id) ?? []),
+            stop,
+          ]);
+        }
+      }
+      const loadedBilties = baseBilties.map((bilty) => ({
         ...bilty,
+        location_stops: locationStopsByBookingId.get(bilty.id) ?? [],
         movement_group: groupMap.get(bilty.bilty_group_id) ?? null,
       }));
       let listSettlementMap = new Map<string, VehicleSettlementDisplay | null>();
@@ -463,12 +515,29 @@ export default function BiltyManager() {
         }
       }
       const dueDatesByBookingId: Record<string, string | null> = {};
+      const obligationIdsByBookingId: Record<string, string> = {};
+      const transactionDatesByBookingId: Record<string, string> = {};
       const linkedTransactionIds = Array.from(linksByBookingId.values(), (link) => link.obligation_transaction_id);
+      let latestDueDateByObligation = new Map<string, string>();
+      if (linkedTransactionIds.length > 0) {
+        try {
+          latestDueDateByObligation = await getLatestOtherAddaBiltyDueDates(otherAddaTenantId, linkedTransactionIds);
+          setOtherAddaDueDateCorrectionAvailable(true);
+        } catch (correctionLookupError) {
+          const mapped = mapOtherAddaError(correctionLookupError);
+          if (mapped.code !== "PGRST205" && mapped.code !== "42P01") throw correctionLookupError;
+          // Before the forward migration is installed, the original due date remains readable.
+          // The correction action stays hidden until the audit ledger is available.
+          setOtherAddaDueDateCorrectionAvailable(false);
+        }
+      } else {
+        setOtherAddaDueDateCorrectionAvailable(true);
+      }
       for (let offset = 0; offset < linkedTransactionIds.length; offset += 100) {
         const batchIds = linkedTransactionIds.slice(offset, offset + 100);
         const { data: obligationRows, error: obligationError } = await supabase
           .from("other_adda_transactions")
-          .select("id, adda_id, other_adda_id, event_type, origin, side, amount, due_date")
+          .select("id, adda_id, other_adda_id, event_type, origin, side, amount, transaction_date, due_date")
           .in("id", batchIds);
         if (obligationError) throw obligationError;
         if (requestId !== loadDataRequestRef.current || selectedAddaIdRef.current !== otherAddaTenantId) return false;
@@ -489,7 +558,9 @@ export default function BiltyManager() {
             || canonicalDecimal(obligation.amount) !== canonicalDecimal(booking.freight)) {
             throw new Error("Bilty Other Adda obligation link evidence is inconsistent.");
           }
-          dueDatesByBookingId[bookingId] = obligation.due_date;
+          dueDatesByBookingId[bookingId] = latestDueDateByObligation.get(obligation.id) ?? obligation.due_date;
+          obligationIdsByBookingId[bookingId] = obligation.id;
+          transactionDatesByBookingId[bookingId] = obligation.transaction_date;
         }
       }
       setMovementGroups(groupRows);
@@ -497,6 +568,11 @@ export default function BiltyManager() {
       linkedEvidenceAddaIdRef.current = otherAddaTenantId;
       linkedOtherAddaBookingIdsRef.current = linkedIds;
       otherAddaDueDatesByBookingIdRef.current = dueDatesByBookingId;
+      otherAddaObligationIdsByBookingIdRef.current = obligationIdsByBookingId;
+      otherAddaTransactionDatesByBookingIdRef.current = transactionDatesByBookingId;
+      setOtherAddaDueDatesByBookingId(dueDatesByBookingId);
+      setOtherAddaObligationIdsByBookingId(obligationIdsByBookingId);
+      setOtherAddaTransactionDatesByBookingId(transactionDatesByBookingId);
       setLinkedOtherAddaBookingIds(linkedIds);
 
       if (!movementGroupId) {
@@ -538,6 +614,15 @@ export default function BiltyManager() {
   const availableParties = useMemo(() => parties.filter((party) => party.adda_id === form.addaId), [form.addaId, parties]);
   const availableOtherAddas = useMemo(() => otherAddas.filter((otherAdda) => otherAdda.adda_id === form.addaId), [form.addaId, otherAddas]);
   const editingHasOtherAddaObligation = editingId !== null && linkedOtherAddaBookingIds.has(editingId);
+  const editingBilty = editingId ? bilties.find((bilty) => bilty.id === editingId && bilty.adda_id === form.addaId) ?? null : null;
+  const editingOtherAdda = editingBilty?.freight_receivable_other_adda_id
+    ? availableOtherAddas.find((otherAdda) => otherAdda.id === editingBilty.freight_receivable_other_adda_id) ?? null
+    : null;
+  const editingObligationTransactionId = editingId ? otherAddaObligationIdsByBookingId[editingId] ?? null : null;
+  const editingObligationTransactionDate = editingId ? otherAddaTransactionDatesByBookingId[editingId] ?? null : null;
+  const editingEffectiveDueDate = editingId ? otherAddaDueDatesByBookingId[editingId] ?? null : null;
+  const canCorrectOtherAddaDueDate = profile?.is_active === true
+    && (profile.role === USER_ROLES.addaAdmin || profile.role === USER_ROLES.superAdmin);
   const availableVehicles = useMemo(() => vehicles.filter((vehicle) => vehicle.adda_id === form.addaId), [form.addaId, vehicles]);
   const selectedMovementGroup = useMemo(
     () => movementGroups.find((group) => group.id === form.groupId && group.adda_id === form.addaId) ?? null,
@@ -629,8 +714,8 @@ export default function BiltyManager() {
         bilty.external_vehicle_no,
         bilty.sender_name,
         bilty.receiver_name,
-        bilty.from_city,
-        bilty.to_city,
+        ...biltyLocationNames(bilty, "from"),
+        ...biltyLocationNames(bilty, "to"),
       ].filter(Boolean).join(" ").toLocaleLowerCase();
       return !keyword || searchable.includes(keyword);
     });
@@ -782,10 +867,8 @@ export default function BiltyManager() {
       clearingAgent: bilty.clearing_agent ?? "",
       shippingLine: bilty.shipping_line ?? "",
       containerCargo: bilty.container_cargo ?? "",
-      fromLocationId: bilty.from_location_id ?? "",
-      toLocationId: bilty.to_location_id ?? "",
-      fromLocationSearch: relation(bilty.from_location)?.name ?? bilty.from_city ?? "",
-      toLocationSearch: relation(bilty.to_location)?.name ?? bilty.to_city ?? "",
+      fromLocations: restoreBiltyLocationDrafts(bilty, "from"),
+      toLocations: restoreBiltyLocationDrafts(bilty, "to"),
       senderName: bilty.sender_name ?? "",
       senderPhone: bilty.sender_phone ?? "",
       receiverName: bilty.receiver_name ?? "",
@@ -833,6 +916,32 @@ export default function BiltyManager() {
     setForm((current) => ({
       ...current,
       items: current.items.length === 1 ? current.items : current.items.filter((item) => item.clientId !== clientId),
+    }));
+  }
+
+  function updateLocation(side: BiltyLocationSide, clientId: string, searchValue: string, locationId: string) {
+    const key = side === "from" ? "fromLocations" : "toLocations";
+    setForm((current) => ({
+      ...current,
+      [key]: current[key].map((location) => location.clientId === clientId
+        ? { ...location, search: searchValue, locationId }
+        : location),
+    }));
+  }
+
+  function addLocation(side: BiltyLocationSide) {
+    const key = side === "from" ? "fromLocations" : "toLocations";
+    setForm((current) => ({
+      ...current,
+      [key]: addBiltyLocationDraft(current[key], side, String(nextItemId.current++)),
+    }));
+  }
+
+  function removeLocation(side: BiltyLocationSide, clientId: string) {
+    const key = side === "from" ? "fromLocations" : "toLocations";
+    setForm((current) => ({
+      ...current,
+      [key]: removeBiltyLocationDraft(current[key], clientId),
     }));
   }
 
@@ -891,9 +1000,15 @@ export default function BiltyManager() {
       setErrorMessage(t("bilty.validation.amountsNonNegative"));
       return;
     }
-    if (!form.addaId || !form.biltyNo.trim() || !form.biltyDate || !form.fromLocationId ||
-      !form.toLocationId || invalidItem || !isFiniteNonNegative(form.freight)) {
+    if (!form.addaId || !form.biltyNo.trim() || !form.biltyDate || invalidItem || !isFiniteNonNegative(form.freight)) {
       setErrorMessage(t("bilty.validation.required"));
+      return;
+    }
+    const fromLocationIssue = validateBiltyLocationDrafts(form.fromLocations);
+    const toLocationIssue = validateBiltyLocationDrafts(form.toLocations);
+    const locationIssue = fromLocationIssue ?? toLocationIssue;
+    if (locationIssue) {
+      setErrorMessage(t(`bilty.validation.location.${locationIssue}`));
       return;
     }
     if ((form.tripType === "return" || form.tripType === "local") && !form.groupId) {
@@ -943,68 +1058,72 @@ export default function BiltyManager() {
     saveLock.current = true;
     setIsSaving(true);
     try {
-      const { data: savedBookingData, error } = await supabase.rpc("save_bilty_with_items_v2", {
-        p_bilty_id: editingId,
-        p_adda_id: form.addaId,
-        p_booking_no: form.biltyNo.trim(),
-        p_booking_date: form.biltyDate,
-        p_loading_date: form.loadingDate || null,
-        p_group_id: form.groupId || null,
-        p_trip_type: form.tripType,
-        p_freight_type: form.freightType,
-        p_bilty_type: effectiveBiltyType,
-        p_party_id: form.partyId || null,
-        p_broker_id: form.brokerId || null,
-        p_reference_no: form.referenceNo.trim() || null,
-        p_departure_date: form.departureDate || null,
-        p_arrival_date: form.arrivalDate || null,
-        p_vehicle_id: effectiveVehicleId || null,
-        p_external_vehicle_no: form.externalVehicleNo.trim() || null,
-        p_external_vehicle_type: form.externalVehicleType.trim() || null,
-        p_external_owner_name: form.externalOwnerName.trim() || null,
-        p_container_no: form.containerNo.trim() || null,
-        p_container_size: form.containerSize.trim() || null,
-        p_container_weight: form.containerWeight ? Number(form.containerWeight) : null,
-        p_container_serial: form.containerSerial.trim() || null,
-        p_container_port: form.containerPort.trim() || null,
-        p_clearing_agent: form.clearingAgent.trim() || null,
-        p_shipping_line: form.shippingLine.trim() || null,
-        p_container_cargo: form.containerCargo.trim() || null,
-        p_from_location_id: form.fromLocationId,
-        p_to_location_id: form.toLocationId,
-        p_sender_name: form.senderName.trim(),
-        p_sender_phone: form.senderPhone.trim(),
-        p_receiver_name: form.receiverName.trim(),
-        p_receiver_phone: form.receiverPhone.trim(),
-        p_freight: Number(form.freight),
-        p_vehicle_freight: amountOrZero(vehicleFreight),
-        p_advance_vehicle: Number(form.advanceVehicle || 0),
-        p_advance_bilty: form.freightReceivableFrom === "other_adda" && !editingId
-          ? 0
-          : Number(form.advanceBilty || 0),
-        p_advance_commission: Number(form.advanceCommission || 0),
-        p_overweight_charges: amountOrZero(form.overweightCharges),
-        p_mt_charges_receivable: Number(form.mtChargesReceivable || 0),
-        p_mt_charges_payable: Number(form.mtChargesPayable || 0),
-        p_party_commission: Number(form.partyCommission || 0),
-        p_broker_commission: amountOrZero(form.brokerCommission),
-        p_advance_brokerage: Number(form.advanceBrokerage || 0),
-        p_lolo_charges: amountOrZero(loloCharges),
-        p_other_income: Number(form.otherIncome || 0),
-        p_deduction_adjustment: Number(form.deductionAdjustment || 0),
-        p_account_type: form.accountType || null,
-        p_items: form.items.map((item) => ({
-          goods_name: item.goodsName.trim(),
-          quantity: Number(item.quantity),
-          weight: item.weight ? Number(item.weight) : null,
-          unit: item.unit.trim(),
-          remarks: item.remarks.trim() || null,
-        })),
-        p_loading_source: form.loadingSource,
-        p_loading_source_other_adda_id: form.loadingSource === "other_adda" ? form.loadingSourceOtherAddaId : null,
-        p_freight_receivable_from: form.freightReceivableFrom,
-        p_freight_receivable_other_adda_id: form.freightReceivableFrom === "other_adda" ? form.freightReceivableOtherAddaId : null,
-        p_other_adda_due_date: form.freightReceivableFrom === "other_adda" ? form.otherAddaDueDate || null : null,
+      const { data: savedBookingData, error } = await supabase.rpc("save_bilty_with_ordered_locations", {
+        p_bilty_header: {
+          p_bilty_id: editingId,
+          p_adda_id: form.addaId,
+          p_booking_no: form.biltyNo.trim(),
+          p_booking_date: form.biltyDate,
+          p_loading_date: form.loadingDate || null,
+          p_group_id: form.groupId || null,
+          p_trip_type: form.tripType,
+          p_freight_type: form.freightType,
+          p_bilty_type: effectiveBiltyType,
+          p_party_id: form.partyId || null,
+          p_broker_id: form.brokerId || null,
+          p_reference_no: form.referenceNo.trim() || null,
+          p_departure_date: form.departureDate || null,
+          p_arrival_date: form.arrivalDate || null,
+          p_vehicle_id: effectiveVehicleId || null,
+          p_external_vehicle_no: form.externalVehicleNo.trim() || null,
+          p_external_vehicle_type: form.externalVehicleType.trim() || null,
+          p_external_owner_name: form.externalOwnerName.trim() || null,
+          p_container_no: form.containerNo.trim() || null,
+          p_container_size: form.containerSize.trim() || null,
+          p_container_weight: form.containerWeight ? Number(form.containerWeight) : null,
+          p_container_serial: form.containerSerial.trim() || null,
+          p_container_port: form.containerPort.trim() || null,
+          p_clearing_agent: form.clearingAgent.trim() || null,
+          p_shipping_line: form.shippingLine.trim() || null,
+          p_container_cargo: form.containerCargo.trim() || null,
+          p_from_location_id: form.fromLocations[0]?.locationId ?? null,
+          p_to_location_id: form.toLocations[0]?.locationId ?? null,
+          p_sender_name: form.senderName.trim(),
+          p_sender_phone: form.senderPhone.trim(),
+          p_receiver_name: form.receiverName.trim(),
+          p_receiver_phone: form.receiverPhone.trim(),
+          p_freight: Number(form.freight),
+          p_vehicle_freight: amountOrZero(vehicleFreight),
+          p_advance_vehicle: Number(form.advanceVehicle || 0),
+          p_advance_bilty: form.freightReceivableFrom === "other_adda" && !editingId
+            ? 0
+            : Number(form.advanceBilty || 0),
+          p_advance_commission: Number(form.advanceCommission || 0),
+          p_overweight_charges: amountOrZero(form.overweightCharges),
+          p_mt_charges_receivable: Number(form.mtChargesReceivable || 0),
+          p_mt_charges_payable: Number(form.mtChargesPayable || 0),
+          p_party_commission: Number(form.partyCommission || 0),
+          p_broker_commission: amountOrZero(form.brokerCommission),
+          p_advance_brokerage: Number(form.advanceBrokerage || 0),
+          p_lolo_charges: amountOrZero(loloCharges),
+          p_other_income: Number(form.otherIncome || 0),
+          p_deduction_adjustment: Number(form.deductionAdjustment || 0),
+          p_account_type: form.accountType || null,
+          p_items: form.items.map((item) => ({
+            goods_name: item.goodsName.trim(),
+            quantity: Number(item.quantity),
+            weight: item.weight ? Number(item.weight) : null,
+            unit: item.unit.trim(),
+            remarks: item.remarks.trim() || null,
+          })),
+          p_loading_source: form.loadingSource,
+          p_loading_source_other_adda_id: form.loadingSource === "other_adda" ? form.loadingSourceOtherAddaId : null,
+          p_freight_receivable_from: form.freightReceivableFrom,
+          p_freight_receivable_other_adda_id: form.freightReceivableFrom === "other_adda" ? form.freightReceivableOtherAddaId : null,
+          p_other_adda_due_date: form.freightReceivableFrom === "other_adda" ? form.otherAddaDueDate || null : null,
+        },
+        p_from_location_ids: biltyLocationIds(form.fromLocations),
+        p_to_location_ids: biltyLocationIds(form.toLocations),
       });
       if (error) throw error;
 
@@ -1362,6 +1481,52 @@ export default function BiltyManager() {
 
   );
 
+  const locationFields = (side: BiltyLocationSide, labelKey: string) => {
+    const key = side === "from" ? "fromLocations" : "toLocations";
+    const locations = form[key];
+    return (
+      <div className="space-y-3">
+        {locations.map((location, index) => (
+          <div key={location.clientId} className="flex min-w-0 items-end gap-2">
+            <div className="min-w-0 flex-1">
+              <LocationSearchField
+                required
+                label={locations.length > 1 ? `${t(labelKey)} ${index + 1}` : t(labelKey)}
+                placeholder={t("bilty.form.searchLocation")}
+                noResults={t("bilty.form.noMatchingLocation")}
+                searchFailed={t("bilty.form.locationSearchFailed")}
+                clearLabel={t("bilty.form.clearLocation")}
+                value={location.search}
+                selectedId={location.locationId}
+                onChange={(searchValue, locationId) => updateLocation(side, location.clientId, searchValue, locationId)}
+              />
+            </div>
+            <div className="flex shrink-0 gap-1 pb-0.5">
+              <button
+                type="button"
+                onClick={() => addLocation(side)}
+                disabled={isSaving}
+                aria-label={t("bilty.form.addLocation")}
+                title={t("bilty.form.addLocation")}
+                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-blue-200 bg-blue-50 text-blue-700 transition hover:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50"
+              ><Plus size={18} aria-hidden="true" /></button>
+              {locations.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => removeLocation(side, location.clientId)}
+                  disabled={isSaving}
+                  aria-label={t("bilty.form.removeLocation")}
+                  title={t("bilty.form.removeLocation")}
+                  className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 disabled:opacity-50"
+                ><Minus size={18} aria-hidden="true" /></button>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  };
+
   return (
     <main dir={dir} className="min-h-screen bg-slate-50 p-3 text-slate-900 sm:p-4 lg:p-6">
       <div className="mx-auto max-w-[1600px] space-y-5 sm:space-y-6">
@@ -1399,7 +1564,7 @@ export default function BiltyManager() {
           <section className={sectionClass}>
             <FormSectionHeading icon={FileText} title={t("bilty.sections.information")} />
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-              <label><span className={labelClass}>{t("bilty.form.adda")}</span><select required name="addaId" value={form.addaId} onChange={(event) => { const addaId = event.target.value; prepareDriverAssignmentRefresh(false); selectedAddaIdRef.current = addaId; linkedEvidenceAddaIdRef.current = ""; linkedOtherAddaBookingIdsRef.current = new Set(); otherAddaDueDatesByBookingIdRef.current = {}; setLinkedOtherAddaBookingIds(new Set()); setForm((current) => ({ ...current, addaId, partyId: "", brokerId: "", vehicleId: "", groupId: "", loadingSourceOtherAddaId: "", freightReceivableOtherAddaId: "", otherAddaDueDate: "", advanceBilty: !editingId && current.freightReceivableFrom === "other_adda" ? "0" : current.advanceBilty })); if (addaId) { void loadData(); } else { loadDataRequestRef.current += 1; setIsLoading(false); void loadBrokersForAdda(""); void loadOtherAddasForAdda(""); } }} disabled={!isSuperAdmin || Boolean(editingId)} className={inputClass}><option value="">{t("bilty.form.selectAdda")}</option>{addas.map((adda) => <option key={adda.id} value={adda.id}>{adda.name}</option>)}</select></label>
+              <label><span className={labelClass}>{t("bilty.form.adda")}</span><select required name="addaId" value={form.addaId} onChange={(event) => { const addaId = event.target.value; prepareDriverAssignmentRefresh(false); selectedAddaIdRef.current = addaId; linkedEvidenceAddaIdRef.current = ""; linkedOtherAddaBookingIdsRef.current = new Set(); otherAddaDueDatesByBookingIdRef.current = {}; otherAddaObligationIdsByBookingIdRef.current = {}; otherAddaTransactionDatesByBookingIdRef.current = {}; setLinkedOtherAddaBookingIds(new Set()); setOtherAddaDueDatesByBookingId({}); setOtherAddaObligationIdsByBookingId({}); setOtherAddaTransactionDatesByBookingId({}); setOtherAddaDueDateCorrectionAvailable(false); setForm((current) => ({ ...current, addaId, partyId: "", brokerId: "", vehicleId: "", groupId: "", loadingSourceOtherAddaId: "", freightReceivableOtherAddaId: "", otherAddaDueDate: "", advanceBilty: !editingId && current.freightReceivableFrom === "other_adda" ? "0" : current.advanceBilty })); if (addaId) { void loadData(); } else { loadDataRequestRef.current += 1; setIsLoading(false); void loadBrokersForAdda(""); void loadOtherAddasForAdda(""); } }} disabled={!isSuperAdmin || Boolean(editingId)} className={inputClass}><option value="">{t("bilty.form.selectAdda")}</option>{addas.map((adda) => <option key={adda.id} value={adda.id}>{adda.name}</option>)}</select></label>
 
               <VoiceTypingField fieldLabel={t("bilty.form.biltyNo")} mode="identifier"><label><span className={labelClass}>{t("bilty.form.biltyNo")}</span><input required name="biltyNo" dir="ltr" value={form.biltyNo} onChange={(event) => updateForm("biltyNo", event.target.value)} className={inputClass} /></label></VoiceTypingField>
 
@@ -1473,7 +1638,23 @@ export default function BiltyManager() {
                 </div>
               </div>
             </div>
-            {editingHasOtherAddaObligation && <p role="status" className="mt-4 rounded-2xl border border-amber-200 bg-gradient-to-r from-amber-50 to-white p-4 text-sm font-semibold leading-6 text-amber-950 shadow-sm">{t("bilty.form.linkedOtherAddaFieldsLocked")}</p>}
+            {editingHasOtherAddaObligation && <div role="status" className="mt-4 rounded-2xl border border-amber-200 bg-gradient-to-r from-amber-50 to-white p-4 text-sm font-semibold leading-6 text-amber-950 shadow-sm"><p>{t("bilty.form.linkedOtherAddaFieldsLocked")}</p>
+              {canCorrectOtherAddaDueDate && otherAddaDueDateCorrectionAvailable && editingBilty && editingOtherAdda
+                && editingObligationTransactionId && editingObligationTransactionDate && <button type="button"
+                  onClick={() => setDueDateCorrectionTarget({
+                    addaId: editingBilty.adda_id,
+                    bookingId: editingBilty.id,
+                    bookingNo: editingBilty.booking_no,
+                    otherAddaId: editingOtherAdda.id,
+                    otherAddaName: editingOtherAdda.adda_name,
+                    obligationTransactionId: editingObligationTransactionId,
+                    transactionDate: editingObligationTransactionDate,
+                    currentDueDate: editingEffectiveDueDate,
+                  })}
+                  className="mt-3 rounded-lg bg-amber-700 px-4 py-2.5 font-extrabold text-white hover:bg-amber-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2">
+                  Correct Due Date
+                </button>}
+            </div>}
           </section>
 
           <section className={sectionClass}>
@@ -1516,8 +1697,8 @@ export default function BiltyManager() {
           <section className={sectionClass}>
             <FormSectionHeading icon={MapPin} title={t("bilty.sections.route")} />
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-              <LocationSearchField required label={t("bilty.form.fromSearch")} placeholder={t("bilty.form.searchLocation")} noResults={t("bilty.form.noMatchingLocation")} searchFailed={t("bilty.form.locationSearchFailed")} clearLabel={t("bilty.form.clearLocation")} value={form.fromLocationSearch} selectedId={form.fromLocationId} onChange={(fromLocationSearch, fromLocationId) => setForm((current) => ({ ...current, fromLocationSearch, fromLocationId }))} />
-              <LocationSearchField required label={t("bilty.form.toSearch")} placeholder={t("bilty.form.searchLocation")} noResults={t("bilty.form.noMatchingLocation")} searchFailed={t("bilty.form.locationSearchFailed")} clearLabel={t("bilty.form.clearLocation")} value={form.toLocationSearch} selectedId={form.toLocationId} onChange={(toLocationSearch, toLocationId) => setForm((current) => ({ ...current, toLocationSearch, toLocationId }))} />
+              <div className="xl:col-span-2">{locationFields("from", "bilty.form.fromSearch")}</div>
+              <div className="xl:col-span-2">{locationFields("to", "bilty.form.toSearch")}</div>
               {textField("senderName", "bilty.form.senderName")}
               {textField("senderPhone", "bilty.form.senderPhone", true)}
               {textField("receiverName", "bilty.form.receiverName")}
@@ -1886,8 +2067,8 @@ export default function BiltyManager() {
                const vehicle = relation(bilty.vehicles);
                const party = relation(bilty.parties)?.name;
                const broker = relation(bilty.brokers)?.broker_name;
-               const from = relation(bilty.from_location)?.name ?? bilty.from_city;
-               const to = relation(bilty.to_location)?.name ?? bilty.to_city;
+               const from = formatBiltyLocationNames(biltyLocationNames(bilty, "from"));
+               const to = formatBiltyLocationNames(biltyLocationNames(bilty, "to"));
                const vehicleSettlement = listVehicleSettlementByBooking.get(bilty.id);
                return <tr key={bilty.id} className="transition-colors hover:bg-blue-50/40">
                  <td dir="ltr" className="whitespace-nowrap px-4 py-3.5 font-extrabold text-blue-900">{bilty.booking_no}</td>
@@ -1909,6 +2090,23 @@ export default function BiltyManager() {
       </div>
 
       {selectedBilty && <BiltyDetailsModal bilty={selectedBilty} onClose={() => setSelectedBilty(null)} onPrint={() => openPrintOptions(selectedBilty)} />}
+      {dueDateCorrectionTarget && <OtherAddaBiltyDueDateCorrectionModal
+        key={`${dueDateCorrectionTarget.bookingId}:${dueDateCorrectionTarget.obligationTransactionId}`}
+        addaId={dueDateCorrectionTarget.addaId}
+        bookingId={dueDateCorrectionTarget.bookingId}
+        bookingNo={dueDateCorrectionTarget.bookingNo}
+        otherAddaId={dueDateCorrectionTarget.otherAddaId}
+        otherAddaName={dueDateCorrectionTarget.otherAddaName}
+        obligationTransactionId={dueDateCorrectionTarget.obligationTransactionId}
+        transactionDate={dueDateCorrectionTarget.transactionDate}
+        currentDueDate={dueDateCorrectionTarget.currentDueDate}
+        onClose={() => setDueDateCorrectionTarget(null)}
+        onSaved={async (dueDate) => {
+          setForm((current) => ({ ...current, otherAddaDueDate: dueDate }));
+          await loadData();
+          setSuccessMessage("Other Adda due date correction was recorded.");
+        }}
+      />}
 
       {selectedChakkarBilties && (
         <ChakkarDetailsModal

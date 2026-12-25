@@ -11,6 +11,7 @@ import { singleResolvedAddaId } from "@/components/print/LedgerStatementPrint";
 import { bilingual, modulePrintLabel, printLabel, printValue, type ModulePrintPresentation } from "@/lib/print/modulePresentation";
 
 import { movementGroupReference, shortMovementGroupId } from "./movementGroups";
+import { biltyLocationNames, formatBiltyLocationNames } from "./locationStops";
 import type { BiltyRow, BiltyTripType } from "./types";
 
 type ChakkarDetailsModalProps = {
@@ -75,13 +76,6 @@ function biltyOwner(bilty: BiltyRow) {
   return relation(bilty.vehicles)?.owner_name ?? bilty.external_owner_name ?? "-";
 }
 
-function biltyLocation(
-  relationValue: BiltyRow["from_location"] | BiltyRow["to_location"],
-  legacyValue: string | null
-) {
-  return relation(relationValue)?.name ?? legacyValue ?? "-";
-}
-
 export default function ChakkarDetailsModal({
   bilties,
   onClose,
@@ -134,8 +128,8 @@ export default function ChakkarDetailsModal({
     const membersHtml = orderedBilties.map((bilty, index) => {
       const party = relation(bilty.parties)?.name ?? "-";
       const broker = relation(bilty.brokers)?.broker_name ?? "-";
-      const fromLocation = biltyLocation(bilty.from_location, bilty.from_city);
-      const toLocation = biltyLocation(bilty.to_location, bilty.to_city);
+      const fromLocation = formatBiltyLocationNames(biltyLocationNames(bilty, "from")) || "-";
+      const toLocation = formatBiltyLocationNames(biltyLocationNames(bilty, "to")) || "-";
       const sender = [bilty.sender_name, bilty.sender_phone].filter(Boolean).join(" / ") || "-";
       const receiver = [bilty.receiver_name, bilty.receiver_phone].filter(Boolean).join(" / ") || "-";
       const items = [...(bilty.bilty_items ?? [])].sort((left, right) => left.line_no - right.line_no);
@@ -220,7 +214,7 @@ export default function ChakkarDetailsModal({
           {
             title: bilingual(`${modulePrintLabel("en", tripKey)} · ${bilty.booking_no}`, `${modulePrintLabel("ur", tripKey)} · ${bilty.booking_no}`),
             columns: ["bilty.form.tripType", "bilty.form.biltyNo", "bilty.form.date", "bilty.form.fromSearch", "bilty.form.toSearch", "bilty.form.party", "bilty.form.broker", "bilty.form.vehicle", "bilty.chakkarDetails.vehicleFreightOwner", "bilty.financial.advanceVehicle"].map(printLabel),
-            rows: [[printLabel(tripKey), printValue(bilty.booking_no), printValue(bilty.booking_date), printValue(biltyLocation(bilty.from_location, bilty.from_city)), printValue(biltyLocation(bilty.to_location, bilty.to_city)), printValue(relation(bilty.parties)?.name), printValue(relation(bilty.brokers)?.broker_name), printValue(biltyVehicle(bilty)), printValue(money(bilty.vehicle_freight)), printValue(money(bilty.advance_vehicle))]],
+            rows: [[printLabel(tripKey), printValue(bilty.booking_no), printValue(bilty.booking_date), printValue(formatBiltyLocationNames(biltyLocationNames(bilty, "from")) || "-"), printValue(formatBiltyLocationNames(biltyLocationNames(bilty, "to")) || "-"), printValue(relation(bilty.parties)?.name), printValue(relation(bilty.brokers)?.broker_name), printValue(biltyVehicle(bilty)), printValue(money(bilty.vehicle_freight)), printValue(money(bilty.advance_vehicle))]],
           },
           {
             title: printLabel("bilty.items.title"),
@@ -339,8 +333,8 @@ export default function ChakkarDetailsModal({
                     {memberDetail(t("bilty.form.loadingDate"), display(bilty.loading_date), true)}
                     {memberDetail(t("bilty.form.departureDate"), display(bilty.departure_date), true)}
                     {memberDetail(t("bilty.form.arrivalDate"), display(bilty.arrival_date), true)}
-                    {memberDetail(t("bilty.form.fromSearch"), biltyLocation(bilty.from_location, bilty.from_city))}
-                    {memberDetail(t("bilty.form.toSearch"), biltyLocation(bilty.to_location, bilty.to_city))}
+                    {memberDetail(t("bilty.form.fromSearch"), formatBiltyLocationNames(biltyLocationNames(bilty, "from")) || "-")}
+                    {memberDetail(t("bilty.form.toSearch"), formatBiltyLocationNames(biltyLocationNames(bilty, "to")) || "-")}
                     {memberDetail(t("bilty.form.party"), party)}
                     {memberDetail(t("bilty.form.broker"), broker)}
                     {memberDetail(t("bilty.form.vehicle"), biltyVehicle(bilty), true)}

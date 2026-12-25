@@ -5,14 +5,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { isUserRole, USER_ROLES, type UserRole } from "@/config/navigation";
 import { supabase } from "@/lib/supabase/client";
-import { getOtherAdda, getOtherAddaBalances, getOtherAddaBiltyTrips, getOtherAddaDueReminders, getOtherAddaPayments, listOtherAddaTransactions, mapOtherAddaError } from "./api";
+import { getLatestOtherAddaBiltyDueDates, getOtherAddaBiltyDueDateCorrectionContext, getOtherAdda, getOtherAddaBalances, getOtherAddaBiltyTrips, getOtherAddaDueReminders, getOtherAddaPayments, listOtherAddaTransactions, mapOtherAddaError } from "./api";
 import OtherAddaEventModal from "./OtherAddaEventModal";
 import OtherAddaCancelModal from "./OtherAddaCancelModal";
 import OtherAddaPaymentForm from "./OtherAddaPaymentForm";
 import OtherAddaPaymentReversalModal from "./OtherAddaPaymentReversalModal";
+import OtherAddaBiltyDueDateCorrectionModal from "./OtherAddaBiltyDueDateCorrectionModal";
 import ModulePageHeading from "@/components/shared/ModulePageHeading";
 import { printOtherAddaPaymentReceipt } from "./OtherAddaPaymentReceipt";
-import type { DatabaseNumeric, OtherAdda, OtherAddaBalance, OtherAddaBiltyTrip, OtherAddaDueReminder, OtherAddaEventType, OtherAddaPayment, OtherAddaSide, OtherAddaTransaction } from "./types";
+import type { DatabaseNumeric, OtherAdda, OtherAddaBalance, OtherAddaBiltyDueDateCorrectionContext, OtherAddaBiltyTrip, OtherAddaDueReminder, OtherAddaEventType, OtherAddaPayment, OtherAddaSide, OtherAddaTransaction } from "./types";
 import { useModuleTransportPrint } from "@/components/print/ModuleTransportPrintButton";
 import { bilingual, printValue, type ModulePrintPresentation } from "@/lib/print/modulePresentation";
 import VoiceTypingField from "@/components/shared/VoiceTypingField";
@@ -65,6 +66,7 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
   const [balanceLoading, setBalanceLoading] = useState(false);
   const [balanceError, setBalanceError] = useState("");
   const [history, setHistory] = useState<OtherAddaTransaction[] | null>(null);
+  const [effectiveDueDatesByTransactionId, setEffectiveDueDatesByTransactionId] = useState<Record<string, string>>({});
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [cancelledOriginalIds, setCancelledOriginalIds] = useState<Set<string> | null>(null);
@@ -88,6 +90,9 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
   const [search, setSearch] = useState("");
   const [eventSide, setEventSide] = useState<OtherAddaSide | null>(null);
   const [cancelEntry, setCancelEntry] = useState<OtherAddaTransaction | null>(null);
+  const [dueDateCorrectionTarget, setDueDateCorrectionTarget] = useState<OtherAddaBiltyDueDateCorrectionContext | null>(null);
+  const [dueDateCorrectionLoadingId, setDueDateCorrectionLoadingId] = useState<string | null>(null);
+  const [dueDateCorrectionAvailable, setDueDateCorrectionAvailable] = useState(false);
   const [paymentSide, setPaymentSide] = useState<OtherAddaSide | null>(null);
   const [paymentToReverse, setPaymentToReverse] = useState<OtherAddaPayment | null>(null);
   const [notice, setNotice] = useState("");
@@ -113,9 +118,9 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
     const request = ++masterRequest.current;
     ++balanceRequest.current; ++historyRequest.current; ++reminderRequest.current; ++paymentRequest.current; ++tripRequest.current;
     setMasterLoading(true); setMasterError(""); setContext(null);
-    setBalance(null); setHistory(null); setCancelledOriginalIds(null); setReminders(null); setPayments(null); setTrips(null);
+    setBalance(null); setHistory(null); setEffectiveDueDatesByTransactionId({}); setCancelledOriginalIds(null); setReminders(null); setPayments(null); setTrips(null);
     setTripPage(0); setTripSearch(""); setTripSearchDraft(""); setTripError("");
-    setEventSide(null); setCancelEntry(null); setPaymentSide(null); setPaymentToReverse(null);
+    setEventSide(null); setCancelEntry(null); setDueDateCorrectionTarget(null); setDueDateCorrectionLoadingId(null); setDueDateCorrectionAvailable(false); setPaymentSide(null); setPaymentToReverse(null);
     try {
       const master = await getOtherAdda(otherAddaId);
       if (!master) throw new Error("Other Adda not found or you do not have access.");
@@ -158,6 +163,7 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
     if (!context) return false;
     const request = ++historyRequest.current;
     setHistoryLoading(true); setHistoryError(""); setHistory(null); setCancelledOriginalIds(null); setHasNext(false);
+    setDueDateCorrectionAvailable(false);
     try {
       const rows = await listOtherAddaTransactions({ other_adda_id: context.master.id,
         offset: page * pageSize, limit: pageSize + 1, date_from: filters.from || undefined,
@@ -167,6 +173,22 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
         if (cents(row.amount) <= BigInt(0)) throw new Error("Invalid history amount returned.");
       }
       const pageRows = rows.slice(0, pageSize);
+      const effectiveDueDates = new Map<string, string>();
+      const linkedBiltyObligationIds = pageRows
+        .filter((row) => row.event_type === "obligation" && row.origin === "bilty")
+        .map((row) => row.id);
+      if (linkedBiltyObligationIds.length > 0) {
+        try {
+          const latest = await getLatestOtherAddaBiltyDueDates(context.master.adda_id, linkedBiltyObligationIds);
+          for (const [id, dueDate] of latest) effectiveDueDates.set(id, dueDate);
+          if (request === historyRequest.current) setDueDateCorrectionAvailable(true);
+        } catch (failure) {
+          const mapped = mapOtherAddaError(failure);
+          if (mapped.code !== "PGRST205" && mapped.code !== "42P01") throw failure;
+          if (request === historyRequest.current) setDueDateCorrectionAvailable(false);
+          // Preserve the original due date display until the forward audit migration is installed.
+        }
+      }
       const originalIds = pageRows.filter((row) => row.event_type === "obligation").map((row) => row.id);
       const reversalRows = originalIds.length ? await listOtherAddaTransactions({
         other_adda_id: context.master.id, event_type: "reversal",
@@ -179,7 +201,13 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
         }
         cancelled.add(reversal.reverses_transaction_id);
       }
-      if (request === historyRequest.current) { setHistory(pageRows); setCancelledOriginalIds(cancelled); setHasNext(rows.length > pageSize); return true; }
+      if (request === historyRequest.current) {
+        setHistory(pageRows);
+        setEffectiveDueDatesByTransactionId(Object.fromEntries(effectiveDueDates));
+        setCancelledOriginalIds(cancelled);
+        setHasNext(rows.length > pageSize);
+        return true;
+      }
     } catch (failure) {
       if (request === historyRequest.current) setHistoryError(mapOtherAddaError(failure).message);
       return false;
@@ -335,6 +363,35 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
     setNotice(failed.length === 0 ? "Payment reversed and account refreshed." : `Payment reversed, but ${failed.join(", ")} refresh failed. Refresh the account.`);
   }
 
+  const canCorrectDueDate = Boolean(context && (context.role === USER_ROLES.superAdmin || context.role === USER_ROLES.addaAdmin));
+  async function openDueDateCorrection(row: OtherAddaTransaction) {
+    if (!context || !canCorrectDueDate || !dueDateCorrectionAvailable || row.event_type !== "obligation" || row.origin !== "bilty") return;
+    setDueDateCorrectionLoadingId(row.id);
+    setNotice("");
+    try {
+      const target = await getOtherAddaBiltyDueDateCorrectionContext(context.master.adda_id, context.master.id, row.id);
+      if (target.adda_id !== context.master.adda_id || target.other_adda_id !== context.master.id || target.obligation_transaction_id !== row.id) {
+        throw new Error("Bilty obligation correction context mismatch.");
+      }
+      setDueDateCorrectionTarget({
+        ...target,
+        due_date: effectiveDueDatesByTransactionId[row.id] ?? target.due_date,
+      });
+    } catch (failure) {
+      setNotice(mapOtherAddaError(failure).message);
+    } finally {
+      setDueDateCorrectionLoadingId(null);
+    }
+  }
+
+  async function dueDateCorrectionSaved() {
+    setDueDateCorrectionTarget(null);
+    const [historyOk, remindersOk] = await Promise.all([loadHistory(), loadReminders()]);
+    setNotice(historyOk && remindersOk
+      ? "Due date correction recorded; account history and reminders refreshed."
+      : "Due date correction was recorded, but a read-only refresh failed. Refresh the account.");
+  }
+
   function printOtherAddaPayment(payment: OtherAddaPayment) {
     if (!context) return;
     const reversed = payment.event_type === "reversal";
@@ -366,6 +423,7 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
     setHistoryError("");
     try {
       const allTransactions: OtherAddaTransaction[] = [];
+      const effectiveDueDates = new Map<string, string>();
       const batchSize = 1000;
       for (let offset = 0; offset < 100_000; offset += batchSize) {
         const batch = await listOtherAddaTransactions({
@@ -375,6 +433,19 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
         });
         for (const row of batch) {
           if (row.other_adda_id !== scopeId || row.adda_id !== context.master.adda_id) throw new Error("Account history scope mismatch.");
+        }
+        const biltyObligationIds = batch
+          .filter((row) => row.event_type === "obligation" && row.origin === "bilty")
+          .map((row) => row.id);
+        if (biltyObligationIds.length > 0) {
+          try {
+            const latest = await getLatestOtherAddaBiltyDueDates(context.master.adda_id, biltyObligationIds);
+            for (const [id, dueDate] of latest) effectiveDueDates.set(id, dueDate);
+          } catch (failure) {
+            const mapped = mapOtherAddaError(failure);
+            if (mapped.code !== "PGRST205" && mapped.code !== "42P01") throw failure;
+            // Before migration deployment, print the original stored date.
+          }
         }
         allTransactions.push(...batch);
         if (batch.length < batchSize) break;
@@ -402,7 +473,7 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
             title: bilingual("Append-only obligations and reversals", "واجبات اور واپسیوں کی تاریخ"),
             columns: ["Date", "Due date", "Side", "Reference", "Description", "LENA", "DENA", "Event"].map((en) => bilingual(en, ({ Date: "تاریخ", "Due date": "واجب الادا تاریخ", Side: "قسم", Reference: "حوالہ", Description: "تفصیل", LENA: "لینا", DENA: "دینا", Event: "اندراج" } as Record<string, string>)[en])),
             rows: allTransactions.map((row) => [
-              printValue(row.transaction_date), printValue(row.event_type === "obligation" ? row.due_date : null),
+              printValue(row.transaction_date), printValue(row.event_type === "obligation" ? effectiveDueDates.get(row.id) ?? row.due_date : null),
               bilingual(row.side === "receivable" ? "LENA" : "DENA", row.side === "receivable" ? "لینا" : "دینا"),
               printValue(row.reference_no), printValue(row.description),
               row.side === "receivable" ? money(row.amount, row.event_type === "reversal") : "—",
@@ -537,13 +608,26 @@ export default function OtherAddaAccount({ otherAddaId }: { otherAddaId: string 
         {historyError && <div role="alert" className="m-5 rounded-lg border border-red-200 bg-red-50 p-4 font-semibold text-red-800">{historyError}<button type="button" disabled={historyLoading} onClick={() => void loadHistory()} className={`${button} ms-3`}>Retry History</button></div>}
         {!historyLoading && !historyError && history !== null && cancelledOriginalIds !== null && <><div className="overflow-x-auto"><table className="w-full min-w-[1320px]"><thead className="bg-blue-600 text-white"><tr>{["Date", "Due Date", "Side", "Reference No", "Description", "LENA", "DENA", "Entry Type", "Created At", "Action"].map((label) => <th key={label} className="p-4 text-start font-bold">{label}</th>)}</tr></thead><tbody>
           {!visible?.length && <tr><td colSpan={10} className="p-10 text-center font-bold">{history.length ? "No entries match search on this page." : page > 0 ? "No entries on this page. Use Previous or refresh history." : filters.from || filters.to || filters.side || filters.event ? "No history matches these filters." : balance ? "No entry history yet." : "No history returned. Account balances are not yet verified."}</td></tr>}
-          {visible?.map((row) => <tr key={row.id} className={`border-b ${row.event_type === "reversal" ? "bg-amber-50" : "hover:bg-blue-50/50"}`}><td className="p-4" dir="ltr">{row.transaction_date}</td><td className="whitespace-nowrap p-4" dir="ltr">{row.event_type === "obligation" && row.due_date ? calendarDate(row.due_date) : "—"}</td><td className="p-4 font-bold">{row.side === "receivable" ? "LENA HAI" : "DENA HAI"}</td><td className="p-4">{row.reference_no || "—"}</td><td className="max-w-xs whitespace-pre-wrap break-words p-4">{row.description}</td><td dir="ltr" className="whitespace-nowrap p-4 font-bold">{row.side === "receivable" ? money(row.amount, row.event_type === "reversal") : "—"}</td><td dir="ltr" className="whitespace-nowrap p-4 font-bold">{row.side === "payable" ? money(row.amount, row.event_type === "reversal") : "—"}</td><td className="p-4"><p className="font-extrabold">{row.event_type === "reversal" ? "Entry Cancel" : "Asal Entry"}</p>{row.reverses_transaction_id && <p className="mt-1 text-xs" title={row.reverses_transaction_id}>Entry Cancel of {row.reverses_transaction_id.slice(0, 8)}</p>}{row.event_type === "obligation" && cancelledOriginalIds.has(row.id) && <p className="mt-1 text-xs font-bold text-amber-900">Cancelled</p>}</td><td className="whitespace-nowrap p-4" dir="ltr">{createdAt(row.created_at)}</td><td className="p-4">{row.event_type === "obligation" && !cancelledOriginalIds.has(row.id) ? String(row.origin) === "bilty" ? <span className="max-w-xs text-sm font-semibold text-slate-600">Bilty-linked entry — correction workflow required</span> : canCancel && String(row.origin) === "manual" ? <button type="button" onClick={() => { setNotice(""); setCancelEntry(row); }} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 font-bold text-amber-900 hover:bg-amber-100">Cancel Entry</button> : "—" : "—"}</td></tr>)}
+          {visible?.map((row) => <tr key={row.id} className={`border-b ${row.event_type === "reversal" ? "bg-amber-50" : "hover:bg-blue-50/50"}`}><td className="p-4" dir="ltr">{row.transaction_date}</td><td className="whitespace-nowrap p-4" dir="ltr">{row.event_type === "obligation" && (effectiveDueDatesByTransactionId[row.id] ?? row.due_date) ? calendarDate(effectiveDueDatesByTransactionId[row.id] ?? row.due_date!) : "—"}</td><td className="p-4 font-bold">{row.side === "receivable" ? "LENA HAI" : "DENA HAI"}</td><td className="p-4">{row.reference_no || "—"}</td><td className="max-w-xs whitespace-pre-wrap break-words p-4">{row.description}</td><td dir="ltr" className="whitespace-nowrap p-4 font-bold">{row.side === "receivable" ? money(row.amount, row.event_type === "reversal") : "—"}</td><td dir="ltr" className="whitespace-nowrap p-4 font-bold">{row.side === "payable" ? money(row.amount, row.event_type === "reversal") : "—"}</td><td className="p-4"><p className="font-extrabold">{row.event_type === "reversal" ? "Entry Cancel" : "Asal Entry"}</p>{row.reverses_transaction_id && <p className="mt-1 text-xs" title={row.reverses_transaction_id}>Entry Cancel of {row.reverses_transaction_id.slice(0, 8)}</p>}{row.event_type === "obligation" && cancelledOriginalIds.has(row.id) && <p className="mt-1 text-xs font-bold text-amber-900">Cancelled</p>}</td><td className="whitespace-nowrap p-4" dir="ltr">{createdAt(row.created_at)}</td><td className="p-4">{row.event_type === "obligation" && !cancelledOriginalIds.has(row.id) ? String(row.origin) === "bilty" ? canCorrectDueDate && dueDateCorrectionAvailable ? <button type="button" disabled={dueDateCorrectionLoadingId === row.id} onClick={() => void openDueDateCorrection(row)} className={button}>{dueDateCorrectionLoadingId === row.id ? "Loading…" : "Correct Due Date"}</button> : <span className="max-w-xs text-sm font-semibold text-slate-600">{canCorrectDueDate ? "Due-date correction is unavailable until its database migration is installed." : "Due date corrections require Adda Admin authorization."}</span> : canCancel && String(row.origin) === "manual" ? <button type="button" onClick={() => { setNotice(""); setCancelEntry(row); }} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 font-bold text-amber-900 hover:bg-amber-100">Cancel Entry</button> : "—" : "—"}</td></tr>)}
         </tbody></table></div><nav aria-label="Account history pagination" className="flex flex-wrap items-center justify-between gap-3 p-5"><p className="font-bold">Page {page + 1} · {history.length} loaded entries</p><div className="flex gap-2"><button type="button" disabled={page === 0} onClick={() => setPage(page - 1)} className={button}>Previous</button><button type="button" disabled={!hasNext} onClick={() => setPage(page + 1)} className={button}>Next</button></div></nav></>}
       </section>
       {eventSide && master.status === "active" && <OtherAddaEventModal key={eventSide} otherAddaId={master.id} otherAddaName={master.adda_name} side={eventSide} onClose={() => setEventSide(null)} onSaved={async () => { await posted(); }} />}
       {cancelEntry && canCancel && String(cancelEntry.origin) === "manual" && <OtherAddaCancelModal key={cancelEntry.id} entry={cancelEntry} onClose={() => setCancelEntry(null)} onSaved={async () => { await cancelled(); }} />}
       {paymentSide && master.status === "active" && balance && <OtherAddaPaymentForm key={paymentSide} otherAddaId={master.id} otherAddaName={master.adda_name} side={paymentSide} outstanding={paymentSide === "receivable" ? balance.gross_receivable : balance.gross_payable} onClose={() => setPaymentSide(null)} onSaved={paymentPosted} />}
       {paymentToReverse && canCancel && <OtherAddaPaymentReversalModal key={paymentToReverse.id} payment={paymentToReverse} onClose={() => setPaymentToReverse(null)} onSaved={paymentReversed} />}
+      {dueDateCorrectionTarget && canCorrectDueDate && <OtherAddaBiltyDueDateCorrectionModal
+        key={`${dueDateCorrectionTarget.booking_id}:${dueDateCorrectionTarget.obligation_transaction_id}`}
+        addaId={dueDateCorrectionTarget.adda_id}
+        bookingId={dueDateCorrectionTarget.booking_id}
+        bookingNo={dueDateCorrectionTarget.booking_no}
+        otherAddaId={dueDateCorrectionTarget.other_adda_id}
+        otherAddaName={master.adda_name}
+        obligationTransactionId={dueDateCorrectionTarget.obligation_transaction_id}
+        transactionDate={dueDateCorrectionTarget.transaction_date}
+        currentDueDate={dueDateCorrectionTarget.due_date}
+        onClose={() => setDueDateCorrectionTarget(null)}
+        onSaved={dueDateCorrectionSaved}
+      />}
       {modulePrint.dialog}
     </>}
   </main>;

@@ -15,6 +15,14 @@ export type BiltyItemDraft = {
   remarks: string;
 };
 
+export type BiltyLocationSide = "from" | "to";
+
+export type BiltyLocationDraft = {
+  clientId: string;
+  locationId: string;
+  search: string;
+};
+
 /**
  * Canonical editable Bilty state. Future voice/OCR adapters can populate this
  * shape without coupling themselves to individual React input setters.
@@ -50,10 +58,8 @@ export type BiltyFormState = {
   clearingAgent: string;
   shippingLine: string;
   containerCargo: string;
-  fromLocationId: string;
-  toLocationId: string;
-  fromLocationSearch: string;
-  toLocationSearch: string;
+  fromLocations: BiltyLocationDraft[];
+  toLocations: BiltyLocationDraft[];
   senderName: string;
   senderPhone: string;
   receiverName: string;
@@ -106,6 +112,18 @@ export type BiltyLoadingCreationResult = {
 };
 
 export type BiltyRelation = { id?: string; name?: string | null };
+
+export type BiltyLocationStopRow = {
+  booking_id: string;
+  adda_id: string;
+  location_side: BiltyLocationSide;
+  sequence_no: number;
+  location_id: string;
+  location?:
+    | { id: string; name: string; location_type: string }
+    | { id: string; name: string; location_type: string }[]
+    | null;
+};
 
 export type BiltyRow = {
   id: string;
@@ -172,6 +190,7 @@ export type BiltyRow = {
     | null;
   from_location?: { id: string; name: string; location_type: string } | { id: string; name: string; location_type: string }[] | null;
   to_location?: { id: string; name: string; location_type: string } | { id: string; name: string; location_type: string }[] | null;
+  location_stops?: BiltyLocationStopRow[];
   bilty_items?: BiltyItemRow[] | null;
   movement_group?: BiltyMovementGroup | null;
 };

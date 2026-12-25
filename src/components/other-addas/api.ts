@@ -2,6 +2,8 @@ import { supabase } from "@/lib/supabase/client";
 import type {
   DatabaseNumeric, FindOtherAddaDuplicatesInput, OtherAdda, OtherAddaBalance,
   OtherAddaDueReminder, OtherAddaDuplicate, OtherAddaListFilters, OtherAddaPagination, OtherAddaTarget,
+  CorrectOtherAddaBiltyDueDateInput, OtherAddaBiltyDueDateCorrection, OtherAddaBiltyDueDateCorrectionFilters,
+  OtherAddaBiltyDueDateCorrectionContext,
   OtherAddaBiltyTrip, OtherAddaBiltyTripFilters, OtherAddaPayment, OtherAddaTransaction, OtherAddaTransactionFilters,
   PostOtherAddaObligationInput, PostOtherAddaPaymentInput,
   ReverseOtherAddaObligationInput, ReverseOtherAddaPaymentInput, SaveOtherAddaInput, SetOtherAddaStatusInput,
@@ -54,6 +56,14 @@ const ERROR_MESSAGES = {
   other_adda_payment_cannot_allocate_reversed_obligation: "A reversed obligation cannot receive a payment.",
   other_adda_payment_allocation_exceeds_outstanding: "This payment exceeds the remaining obligation amount.",
   other_adda_payment_reversal_allocation_mismatch: "Payment reversal allocations do not match the original payment.",
+  invalid_other_adda_bilty_due_date_correction_payload: "Enter a valid corrected due date, reason, and request identifier.",
+  other_adda_bilty_not_found: "The Bilty is unavailable in the authorized Adda.",
+  other_adda_bilty_obligation_not_found: "This Bilty has no linked Other Adda obligation to correct.",
+  other_adda_bilty_obligation_mismatch: "The linked obligation no longer matches this Bilty. No correction was saved.",
+  other_adda_bilty_obligation_reversed: "A reversed obligation cannot be corrected.",
+  other_adda_bilty_due_date_invalid: "The corrected due date cannot be earlier than the obligation date.",
+  other_adda_bilty_due_date_unchanged: "Choose a due date that differs from the current due date.",
+  other_adda_bilty_due_date_idempotency_mismatch: "This request was already used with different correction details. Refresh and review the correction history.",
   other_adda_bilty_obligation_evidence_inconsistent: "A linked Bilty obligation does not match its booking. Contact an admin before using this trip history.",
   other_adda_bilty_settlement_evidence_inconsistent: "Bilty settlement allocations do not reconcile to the obligation. Contact an admin before using this trip history.",
 } as const;
@@ -210,6 +220,11 @@ const tripShape = {
   received: nullableNumeric, balance: nullableNumeric, payment_status: nullableText,
   has_financial_obligation: (v: unknown) => typeof v === "boolean",
 } satisfies Record<keyof OtherAddaBiltyTrip, Validator>;
+const dueDateCorrectionShape = {
+  id, adda_id: id, other_adda_id: id, booking_id: id, obligation_transaction_id: id,
+  previous_due_date: nullableDate, new_due_date: dateText, reason: text,
+  request_id: id, corrected_by: id, corrected_at: text,
+} satisfies Record<keyof OtherAddaBiltyDueDateCorrection, Validator>;
 const duplicateShape = {
   id, adda_name: text, mobile: nullableText, city: nullableText, status: oneOf("active", "archived"),
   name_match: (v: unknown) => typeof v === "boolean", mobile_match: (v: unknown) => typeof v === "boolean",
@@ -335,6 +350,119 @@ export async function getOtherAddaBiltyTrips(filters: OtherAddaBiltyTripFilters)
     p_limit: limit,
     p_offset: offset,
   }), (data) => rows<OtherAddaBiltyTrip>(data, tripShape));
+}
+
+/** Tenant-filtered correction history. RLS is the authorization boundary. */
+export async function listOtherAddaBiltyDueDateCorrections(
+  filters: OtherAddaBiltyDueDateCorrectionFilters,
+): Promise<OtherAddaBiltyDueDateCorrection[]> {
+  if (filters.obligation_transaction_ids.length < 1 || filters.obligation_transaction_ids.length > 1000) {
+    invalidInput("Provide 1–1000 linked obligation IDs.");
+  }
+  const ids = filters.obligation_transaction_ids.map((value) => uuid(value, "Obligation transaction"));
+  return result(
+    supabase.from("other_adda_bilty_due_date_corrections")
+      .select("id,adda_id,other_adda_id,booking_id,obligation_transaction_id,previous_due_date,new_due_date,reason,request_id,corrected_by,corrected_at")
+      .eq("adda_id", uuid(filters.adda_id, "Adda filter"))
+      .in("obligation_transaction_id", ids)
+      .order("corrected_at", { ascending: false }).order("id", { ascending: false })
+      .range(...range(filters)),
+    (data) => rows<OtherAddaBiltyDueDateCorrection>(data, dueDateCorrectionShape),
+  );
+}
+
+/** Return the newest correction per linked obligation without truncating history. */
+export async function getLatestOtherAddaBiltyDueDates(
+  addaId: string,
+  obligationTransactionIds: readonly string[],
+): Promise<Map<string, string>> {
+  if (obligationTransactionIds.length > 1000) invalidInput("Read at most 1,000 linked obligations per request.");
+  const ids = [...new Set(obligationTransactionIds.map((value) => uuid(value, "Obligation transaction")))];
+  const latest = new Map<string, string>();
+  if (ids.length === 0) return latest;
+  let offset = 0;
+  while (true) {
+    const batch = await listOtherAddaBiltyDueDateCorrections({ adda_id: addaId, obligation_transaction_ids: ids, offset, limit: 1000 });
+    for (const row of batch) if (!latest.has(row.obligation_transaction_id)) latest.set(row.obligation_transaction_id, row.new_due_date);
+    if (batch.length < 1000 || latest.size === ids.length) return latest;
+    offset += batch.length;
+  }
+}
+
+/** Resolve the one RLS-visible Bilty link and validate its persisted obligation identity for the account action. */
+export async function getOtherAddaBiltyDueDateCorrectionContext(
+  addaId: string,
+  otherAddaId: string,
+  obligationTransactionId: string,
+): Promise<OtherAddaBiltyDueDateCorrectionContext> {
+  const tenant = uuid(addaId, "Adda");
+  const master = uuid(otherAddaId, "Other Adda");
+  const obligationId = uuid(obligationTransactionId, "Obligation transaction");
+  const linkRows = await result(
+    supabase.from("other_adda_bilty_obligation_links")
+      .select("booking_id,adda_id,other_adda_id,obligation_transaction_id")
+      .eq("adda_id", tenant).eq("other_adda_id", master)
+      .eq("obligation_transaction_id", obligationId).limit(2),
+    (data) => rows<{ booking_id: string; adda_id: string; other_adda_id: string; obligation_transaction_id: string }>(data, {
+      booking_id: id, adda_id: id, other_adda_id: id, obligation_transaction_id: id,
+    }),
+  );
+  if (linkRows.length !== 1) invalidResponse("unique visible Bilty obligation link");
+  const link = linkRows[0];
+  const bookingRows = await result(
+    supabase.from("bookings")
+      .select("id,adda_id,booking_no,freight,freight_receivable_from,freight_receivable_other_adda_id")
+      .eq("id", link.booking_id).eq("adda_id", tenant).limit(2),
+    (data) => rows<{ id: string; adda_id: string; booking_no: string; freight: DatabaseNumeric; freight_receivable_from: string | null; freight_receivable_other_adda_id: string | null }>(data, {
+      id, adda_id: id, booking_no: text, freight: numeric,
+      freight_receivable_from: nullableText, freight_receivable_other_adda_id: nullableId,
+    }),
+  );
+  const obligationRows = await result(
+    supabase.from("other_adda_transactions")
+      .select("id,adda_id,other_adda_id,transaction_date,due_date,side,amount,event_type,origin")
+      .eq("id", obligationId).eq("adda_id", tenant).eq("other_adda_id", master).limit(2),
+    (data) => rows<{ id: string; adda_id: string; other_adda_id: string; transaction_date: string; due_date: string | null; side: string; amount: DatabaseNumeric; event_type: string; origin: string }>(data, {
+      id, adda_id: id, other_adda_id: id, transaction_date: dateText, due_date: nullableDate,
+      side: text, amount: numeric, event_type: text, origin: text,
+    }),
+  );
+  const booking = bookingRows[0];
+  const obligation = obligationRows[0];
+  const normalizeAmount = (value: DatabaseNumeric) => {
+    const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(String(value));
+    if (!match) return null;
+    return `${match[1]}${match[2].replace(/^0+(?=\d)/, "")}${(match[3] ?? "").replace(/0+$/, "") ? `.${(match[3] ?? "").replace(/0+$/, "")}` : ""}`;
+  };
+  if (link.adda_id !== tenant || link.other_adda_id !== master || link.obligation_transaction_id !== obligationId
+    || bookingRows.length !== 1 || !booking || booking.adda_id !== tenant
+    || booking.freight_receivable_from !== "other_adda" || booking.freight_receivable_other_adda_id !== master
+    || obligationRows.length !== 1 || !obligation || obligation.adda_id !== tenant || obligation.other_adda_id !== master
+    || obligation.event_type !== "obligation" || obligation.origin !== "bilty" || obligation.side !== "receivable"
+    || normalizeAmount(obligation.amount) !== normalizeAmount(booking.freight)) {
+    invalidResponse("Bilty obligation identity");
+  }
+  return {
+    adda_id: tenant,
+    booking_id: booking.id,
+    booking_no: booking.booking_no,
+    other_adda_id: master,
+    obligation_transaction_id: obligation.id,
+    transaction_date: obligation.transaction_date,
+    due_date: obligation.due_date,
+  };
+}
+
+/** The RPC derives Adda, Bilty, Other Adda and obligation identity server-side. */
+export async function correctOtherAddaBiltyDueDate(input: CorrectOtherAddaBiltyDueDateInput): Promise<string> {
+  const reason = nonblank(input.reason, "Correction reason").trim();
+  if (reason.length > 2000) invalidInput("Correction reason must be 2,000 characters or fewer.");
+  return result(supabase.rpc("correct_other_adda_bilty_due_date", {
+    p_bilty_id: uuid(input.booking_id, "Bilty"),
+    p_new_due_date: date(input.new_due_date, "Corrected due date"),
+    p_reason: reason,
+    p_request_id: uuid(input.request_id, "Request ID"),
+  }), returnedId);
 }
 
 /** The payment RPC derives Adda from the persisted Other Adda master. */

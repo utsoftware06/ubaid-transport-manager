@@ -8,6 +8,7 @@ import { buildVehicleSettlementDisplay, getParchiVehicleSettlementTotals } from 
 import { supabase } from "@/lib/supabase/client";
 
 import type { BiltyRow } from "./types";
+import { biltyLocationNames, formatBiltyLocationNames } from "./locationStops";
 
 type BiltyDetailsModalProps = {
   bilty: BiltyRow;
@@ -65,8 +66,8 @@ export default function BiltyDetailsModal({
   const party = relation(bilty.parties)?.name ?? "-";
   const broker = relation(bilty.brokers)?.broker_name ?? "-";
   const vehicle = relation(bilty.vehicles);
-  const fromLocation = relation(bilty.from_location)?.name ?? bilty.from_city ?? "-";
-  const toLocation = relation(bilty.to_location)?.name ?? bilty.to_city ?? "-";
+  const fromLocation = formatBiltyLocationNames(biltyLocationNames(bilty, "from")) || "-";
+  const toLocation = formatBiltyLocationNames(biltyLocationNames(bilty, "to")) || "-";
   const vehicleNo = vehicle?.vehicle_no ?? bilty.external_vehicle_no ?? "-";
   const vehicleType = vehicle?.vehicle_type ?? bilty.external_vehicle_type ?? "-";
   const ownerName = vehicle?.owner_name ?? bilty.external_owner_name ?? "-";

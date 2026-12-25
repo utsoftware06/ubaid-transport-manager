@@ -3022,6 +3022,7 @@ export const translations = {
         ownerAutoFilled: "Owner is filled from Vehicle Master",
         fromSearch: "From Location", toSearch: "To Location",
         locationPlaceholder: "Type to search, for example Mian...", searchLocation: "Search Location", noMatchingLocation: "No Matching Location", locationSearchFailed: "Location search failed. Please try again.", clearLocation: "Clear location", selectLocation: "Select location",
+        addLocation: "Add location", removeLocation: "Remove location",
         selectFromLocation: "Select From location", selectToLocation: "Select To location",
         senderName: "Sender Name", senderPhone: "Sender Phone", receiverName: "Receiver Name",
         receiverPhone: "Receiver Phone", freight: "Freight", save: "Save Bilty", update: "Update Bilty",
@@ -3077,6 +3078,11 @@ export const translations = {
       },
       validation: {
         required: "Complete the required Bilty, location, freight and item fields.",
+        location: {
+          required: "Add at least one valid From Location and one valid To Location.",
+          "empty-row": "Select a location in every From and To row or remove the empty row.",
+          duplicate: "Remove duplicate locations from each From or To list.",
+        },
         vehicleRequired: "Select an own vehicle for this Bilty.",
         externalVehicleRequired: "Enter the other vehicle number.",
         duplicateNumber: "This Bilty number already exists in the selected Adda.",
@@ -3087,6 +3093,7 @@ export const translations = {
       },
       messages: {
         loadFailed: "Bilty data could not be loaded. Please try again.",
+        locationSaveFailed: "The Bilty was saved, but its ordered locations could not be saved. Review the locations and save again.",
         chakkarNotFound: "No Bilty found for this Chakkar.",
         targetBiltyNotFound: "The requested Bilty is unavailable in the current Adda scope.",
         linkedObligationLocked: "This Bilty has a linked Other Adda obligation. Its protected fields cannot be changed here.",
@@ -7316,6 +7323,7 @@ export const translations = {
         ownerAutoFilled: "مالک گاڑی ماسٹر سے خودکار درج ہوگا",
         fromSearch: "روانگی کا مقام", toSearch: "منزل کا مقام",
         locationPlaceholder: "تلاش کے لیے لکھیں، مثلاً Mian...", searchLocation: "مقام تلاش کریں", noMatchingLocation: "کوئی مماثل مقام نہیں ملا", locationSearchFailed: "مقام تلاش نہیں ہو سکا۔ دوبارہ کوشش کریں۔", clearLocation: "مقام صاف کریں", selectLocation: "مقام منتخب کریں",
+        addLocation: "مقام شامل کریں", removeLocation: "مقام ہٹائیں",
         selectFromLocation: "روانگی کا مقام منتخب کریں", selectToLocation: "منزل کا مقام منتخب کریں",
         senderName: "بھیجنے والے کا نام", senderPhone: "بھیجنے والے کا فون", receiverName: "وصول کنندہ کا نام",
         receiverPhone: "وصول کنندہ کا فون", freight: "کرایہ", save: "بلٹی محفوظ کریں", update: "بلٹی اپ ڈیٹ کریں",
@@ -7371,6 +7379,11 @@ export const translations = {
       },
       validation: {
         required: "بلٹی، مقام، کرایہ اور آئٹم کے تمام ضروری خانے مکمل کریں۔",
+        location: {
+          required: "کم از کم ایک درست روانگی اور ایک درست منزل کا مقام شامل کریں۔",
+          "empty-row": "ہر روانگی اور منزل والی سطر میں مقام منتخب کریں یا خالی سطر ہٹا دیں۔",
+          duplicate: "روانگی یا منزل کی فہرست سے دہرائے گئے مقامات ہٹا دیں۔",
+        },
         vehicleRequired: "اس بلٹی کے لیے اپنی گاڑی منتخب کریں۔",
         externalVehicleRequired: "دوسری گاڑی کا نمبر درج کریں۔",
         duplicateNumber: "یہ بلٹی نمبر منتخب اڈے میں پہلے سے موجود ہے۔",
@@ -7381,6 +7394,7 @@ export const translations = {
       },
       messages: {
         loadFailed: "بلٹی کا ڈیٹا لوڈ نہیں ہو سکا۔ دوبارہ کوشش کریں۔",
+        locationSaveFailed: "بلٹی محفوظ ہو گئی، مگر ترتیب وار مقامات محفوظ نہیں ہو سکے۔ مقامات دیکھ کر دوبارہ محفوظ کریں۔",
         chakkarNotFound: "اس چکر کے لیے کوئی بلٹی نہیں ملی۔",
         targetBiltyNotFound: "درخواست کردہ بلٹی موجودہ اڈے میں دستیاب نہیں۔",
         linkedObligationLocked: "اس بلٹی کے ساتھ دوسرے اڈے کی مالی ذمہ داری منسلک ہے۔ محفوظ خانے یہاں تبدیل نہیں کیے جا سکتے۔",

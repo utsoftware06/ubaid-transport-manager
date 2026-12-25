@@ -1,4 +1,5 @@
 import type { BiltyRow, BiltyItemRow } from "@/components/bilty/types";
+import { biltyLocationNames, formatBiltyLocationNames } from "@/components/bilty/locationStops";
 import type { PrintBranding } from "./types";
 import { createDefaultPrintSettings } from "./settings";
 import type { PrintDocumentSettingsRow, PrintDocumentSettingsValues } from "./types";
@@ -146,8 +147,8 @@ export function createBiltyPrintPresentation(
   copyType: BiltyCopyType,
 ): BiltyPrintPresentation {
   const vehicle = relation(bilty.vehicles);
-  const from = relation(bilty.from_location)?.name ?? bilty.from_city;
-  const to = relation(bilty.to_location)?.name ?? bilty.to_city;
+  const from = formatBiltyLocationNames(biltyLocationNames(bilty, "from"));
+  const to = formatBiltyLocationNames(biltyLocationNames(bilty, "to"));
   const common: BiltyCommonPresentation = {
     documentType: "bilty",
     isSyntheticSample: false,

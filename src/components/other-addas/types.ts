@@ -174,6 +174,42 @@ export type OtherAddaBiltyTripFilters = OtherAddaPagination & {
   search?: string;
 };
 
+export type OtherAddaBiltyDueDateCorrection = {
+  id: string;
+  adda_id: string;
+  other_adda_id: string;
+  booking_id: string;
+  obligation_transaction_id: string;
+  previous_due_date: string | null;
+  new_due_date: string;
+  reason: string;
+  request_id: string;
+  corrected_by: string;
+  corrected_at: string;
+};
+
+export type CorrectOtherAddaBiltyDueDateInput = {
+  booking_id: string;
+  new_due_date: string;
+  reason: string;
+  request_id: string;
+};
+
+export type OtherAddaBiltyDueDateCorrectionContext = {
+  adda_id: string;
+  booking_id: string;
+  booking_no: string;
+  other_adda_id: string;
+  obligation_transaction_id: string;
+  transaction_date: string;
+  due_date: string | null;
+};
+
+export type OtherAddaBiltyDueDateCorrectionFilters = OtherAddaPagination & {
+  adda_id: string;
+  obligation_transaction_ids: readonly string[];
+};
+
 export type PostOtherAddaPaymentInput = {
   other_adda_id: string;
   payment_date: string;
